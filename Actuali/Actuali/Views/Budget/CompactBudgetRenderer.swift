@@ -7,10 +7,11 @@ import SwiftUI
 enum CompactBudgetCard {
     static let cornerRadius: CGFloat = 12
     static let morph = Animation.easeOut(duration: 0.15)
-    /// In light mode secondarySystemBackground is the same grey as the
-    /// systemGroupedBackground behind the cards, which hides their corners,
-    /// so light mode uses a step darker. Dark mode keeps its old fill.
-    static let fill = UIColor { $0.userInterfaceStyle == .dark ? .secondarySystemBackground : .systemGray5 }
+    /// The screen behind the cards: white in light mode, black in dark.
+    static let backdrop = UIColor.systemBackground
+    /// The backdrop is white, not grouped grey, so the standard secondary
+    /// fill is enough to show the card corners.
+    static let fill = UIColor.secondarySystemBackground
 
     static func shape(topSquare: Bool = false, bottomSquare: Bool = false) -> UnevenRoundedRectangle {
         let top = topSquare ? 0 : cornerRadius
@@ -471,7 +472,7 @@ struct CompactCategoryBudgetRow: View {
             } else {
                 compactContent
             }
-            if showsProgressBars, category.showsProgressBar {
+            if showsProgressBars {
                 CategoryProgressBar(category: category)
             }
         }
@@ -628,7 +629,7 @@ struct CompactCategoryBudgetRow: View {
         balanceColor(
             category,
             goalsEnabled: budgetStore.goalTemplatesEnabled,
-            zero: .secondary
+            isMasked: budgetStore.hideBalances
         )
     }
 
@@ -1028,10 +1029,7 @@ private struct CompactAmountText: View {
 
     private var foregroundColor: Color {
         guard isBalance else {
-            return amount == 0 ? .secondary : .primary
-        }
-        if budgetStore.hideBalances {
-            return .primary
+            return amountSignalColor(.secondary, when: amount == 0, otherwise: .primary, isMasked: budgetStore.hideBalances)
         }
         if let balanceColor {
             return balanceColor

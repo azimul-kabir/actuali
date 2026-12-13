@@ -93,6 +93,8 @@ struct TagTransactionsView: View {
                                 .foregroundStyle(.secondary)
                             Text(budgetStore.displayBalance(totalSpent))
                                 .font(.headline.weight(.semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.7)
                         }
 
                         VStack(alignment: .leading, spacing: 2) {
@@ -101,6 +103,8 @@ struct TagTransactionsView: View {
                                 .foregroundStyle(.secondary)
                             Text(budgetStore.displayBalance(netAmount))
                                 .font(.headline.weight(.semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.7)
                                 .foregroundStyle(netAmount > 0 ? .green : .primary)
                         }
 
@@ -110,6 +114,8 @@ struct TagTransactionsView: View {
                                 .foregroundStyle(.secondary)
                             Text("\(transactionCount)")
                                 .font(.headline.weight(.semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.7)
                         }
                     }
 
@@ -133,12 +139,14 @@ struct TagTransactionsView: View {
                         ProgressView()
                         Spacer()
                     }
-                } else if filteredTransactions.isEmpty {
+                } else if transactions.isEmpty {
                     ContentUnavailableView(
                         String(localized: "No Transactions"),
                         systemImage: "number",
                         description: Text(String(format: String(localized: "No transactions tagged with %@"), tag.displayName))
                     )
+                } else if filteredTransactions.isEmpty {
+                    ContentUnavailableView.search(text: searchText)
                 } else {
                     ForEach(filteredTransactions) { transaction in
                         // Split lines display only, as in CategoryTransactionsView:
@@ -162,11 +170,7 @@ struct TagTransactionsView: View {
         }
         .navigationTitle(tag.displayName)
         .navigationBarTitleDisplayMode(.inline)
-        .searchable(
-            text: $searchText,
-            placement: .navigationBarDrawer(displayMode: .always),
-            prompt: Text(String(localized: "Search tagged transactions"))
-        )
+        .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search transactions")
         .refreshable {
             await budgetStore.refreshTagSummaries()
             await loadTransactions()

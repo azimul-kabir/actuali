@@ -11,7 +11,7 @@ struct UpcomingBillsWidget: Widget {
         }
         .configurationDisplayName(String(localized: "Upcoming Bills"))
         .description(String(localized: "Scheduled bills and upcoming transactions."))
-        .supportedFamilies([.systemSmall, .systemMedium])
+        .supportedFamilies(WidgetFamily.systemFamilies())
     }
 }
 
@@ -39,15 +39,16 @@ struct UpcomingBillsProvider: TimelineProvider {
     }
 
     func getSnapshot(in context: Context, completion: @escaping (UpcomingBillsEntry) -> Void) {
-        completion(context.isPreview ? .sample : currentEntry())
+        completion(context.isPreview ? .sample : currentEntry(for: context.family))
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<UpcomingBillsEntry>) -> Void) {
         let nextMidnight = Calendar.current.startOfDay(for: .now.addingTimeInterval(86400))
-        completion(Timeline(entries: [currentEntry()], policy: .after(nextMidnight)))
+        completion(Timeline(entries: [currentEntry(for: context.family)], policy: .after(nextMidnight)))
     }
 
-    private func currentEntry() -> UpcomingBillsEntry {
+    private func currentEntry(for family: WidgetFamily) -> UpcomingBillsEntry {
+        let limit = WidgetRowLimits.upcomingBills.rows(for: family)
         guard let snapshot = WidgetSnapshotStore.standard()?.read(),
               snapshot.isForMonth(containing: .now) else {
             return UpcomingBillsEntry(date: .now, balancesHidden: false, bills: [], hasSnapshot: false)
@@ -55,7 +56,7 @@ struct UpcomingBillsProvider: TimelineProvider {
         return UpcomingBillsEntry(
             date: snapshot.generatedAt,
             balancesHidden: snapshot.balancesHidden,
-            bills: snapshot.upcomingBills ?? [],
+            bills: snapshot.nextBills(limit: limit),
             hasSnapshot: true
         )
     }
@@ -74,7 +75,7 @@ struct UpcomingBillsWidgetView: View {
             } else if family == .systemSmall {
                 smallLayout(bill: entry.bills[0])
             } else {
-                mediumLayout
+                listLayout
             }
         }
         .containerBackground(.fill.tertiary, for: .widget)
@@ -95,28 +96,28 @@ struct UpcomingBillsWidgetView: View {
         }
     }
 
+    /// Largest Transactions Small's order: the amount, then the bill's row
+    /// with its date (and how due it is) on the line under the name.
     private func smallLayout(bill: WidgetBillItem) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Label {
-                Text(String(localized: "Next Bill"))
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-            } icon: {
-                Image(systemName: "calendar.badge.clock")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
+            header
             Spacer(minLength: 0)
-            Text(bill.title)
-                .font(.subheadline.weight(.semibold))
-                .lineLimit(1)
             Text(bill.formattedAmount)
                 .font(.title2.weight(.semibold))
+                .monospacedDigit()
                 .lineLimit(1)
                 .minimumScaleFactor(0.5)
-                .foregroundStyle(amountColor(for: bill))
+                .foregroundStyle(bill.amountColor(hidden: entry.balancesHidden))
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(bill.statusColor)
+                    .frame(width: 6, height: 6)
+                Text(bill.title)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+            }
             HStack(spacing: 4) {
-                Text(dateString(for: bill))
+                Text(bill.formattedDueDate(locale: locale))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 if bill.status == .overdue {
@@ -129,84 +130,39 @@ struct UpcomingBillsWidgetView: View {
                         .foregroundStyle(.orange)
                 }
             }
+            .lineLimit(1)
+            // Under the name, past the dot, as in the list rows.
+            .padding(.leading, 14)
+            Spacer(minLength: 0)
+            WidgetUpdatedFooter(date: entry.date)
+                .lineLimit(1)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
     }
 
-    private var mediumLayout: some View {
+    /// Medium, large, and extra-large portrait share this list: Medium's
+    /// three bills, or as many as fit. Soonest bills win.
+    private var listLayout: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Label {
-                    Text(String(localized: "Upcoming Bills"))
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                } icon: {
-                    Image(systemName: "calendar.badge.clock")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Text(String(
-                    format: String(localized: "Updated %@", locale: locale),
-                    WidgetDateFormatting.relative(entry.date, locale: locale)
-                ))
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
-            }
-
-            ForEach(Array(entry.bills.prefix(3))) { bill in
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(statusColor(bill.status))
-                        .frame(width: 6, height: 6)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(bill.title)
-                            .font(.subheadline)
-                            .lineLimit(1)
-                        Text(dateString(for: bill))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 8)
-                    Text(bill.formattedAmount)
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
-                        .foregroundStyle(amountColor(for: bill))
-                }
+            header
+            WidgetFittedRows(items: entry.bills) { bill in
+                WidgetDatedRow(
+                    title: bill.title,
+                    date: bill.formattedDueDate(locale: locale),
+                    amount: bill.formattedAmount,
+                    amountColor: bill.amountColor(hidden: entry.balancesHidden),
+                    dot: bill.statusColor
+                )
+                .accessibilityIdentifier("upcomingBillsWidget.billRow")
             }
             Spacer(minLength: 0)
+            WidgetUpdatedFooter(date: entry.date)
+                .lineLimit(1)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
-    private func dateString(for bill: WidgetBillItem) -> String {
-        var comps = DateComponents()
-        comps.year = bill.dueYear
-        comps.month = bill.dueMonth
-        comps.day = bill.dueDay
-        guard let date = Calendar.current.date(from: comps) else {
-            return "\(bill.dueMonth)/\(bill.dueDay)"
-        }
-        let formatter = DateFormatter()
-        formatter.locale = locale
-        formatter.setLocalizedDateFormatFromTemplate("MMM d")
-        return formatter.string(from: date)
-    }
-
-    /// Income schedules read green, as in the Schedules list, so a paycheck
-    /// is not mistaken for a bill. Hidden balances stay neutral so the sign does not leak.
-    private func amountColor(for bill: WidgetBillItem) -> Color {
-        if entry.balancesHidden {
-            return .primary
-        }
-        return bill.amount > 0 ? .green : statusColor(bill.status)
-    }
-
-    private func statusColor(_ status: WidgetBillItem.Status) -> Color {
-        switch status {
-        case .overdue: .red
-        case .due: .orange
-        case .upcoming: .secondary
-        }
+    private var header: some View {
+        WidgetHeader(title: String(localized: "Upcoming Bills"), icon: "calendar.badge.clock")
     }
 }

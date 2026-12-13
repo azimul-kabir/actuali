@@ -10,6 +10,17 @@ struct ActualiWidgetsBundle: WidgetBundle {
         ToBeBudgetedWidget()
         UpcomingBillsWidget()
         SpendingSummaryWidget()
+        RecentTransactionsWidget()
+        TopSpendingWidget()
+        DailyBurnRateWidget()
+        SpendingComparisonWidget()
+        LargestTransactionsWidget()
+        OverspentAlertsWidget()
+        #if canImport(WidgetKit, _version: 749)
+        if #available(iOS 27.0, *) {
+            OverviewWidget()
+        }
+        #endif
         QuickAddTransactionWidget()
     }
 }

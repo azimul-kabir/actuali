@@ -11,27 +11,37 @@ import UIKit
 struct ContentView: View {
     @EnvironmentObject private var budgetStore: BudgetStore
     @StateObject private var notificationRouter = NotificationRouter.shared
+    @Environment(\.horizontalSizeClass) private var sizeClass
+
+    /// What the window measures, read once per layout pass: width and horizontal
+    /// insets together, so a fold resizes the layout in one go.
+    private struct WindowMetrics: Equatable {
+        var width: CGFloat = 0
+        var insets = WindowInsets()
+    }
 
     /// Window width, measured here rather than deeper in the hierarchy so it
     /// doesn't move when a sidebar expands. Feeds `\.isWideLayout`.
-    @State private var windowWidth: CGFloat = 0
+    @State private var metrics = WindowMetrics()
 
-    /// Below this the iPad's split views can't lay out real columns and the
-    /// sidebar becomes an overlay drawer instead; see `\.isWideLayout`.
-    private static let wideLayoutThreshold: CGFloat = 1000
+    private nonisolated static func host(ofDeepLink url: URL) -> String {
+        url.host ?? url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    }
 
     nonisolated static func tab(forDeepLink url: URL) -> Int? {
-        let host = url.host ?? url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        switch host {
-        case "add-transaction":
-            return StartTab.addTransaction.tabTag
+        switch host(ofDeepLink: url) {
         case "budget":
-            return StartTab.budget.tabTag
+            StartTab.budget.tabTag
         case "accounts":
-            return StartTab.accounts.tabTag
+            StartTab.accounts.tabTag
         default:
-            return nil
+            nil
         }
+    }
+
+    /// The widget link that opens the add-transaction sheet rather than a tab.
+    nonisolated static func opensAddTransaction(deepLink url: URL) -> Bool {
+        host(ofDeepLink: url) == "add-transaction"
     }
 
     /// Presents whenever the store publishes an error; dismissing clears it
@@ -49,15 +59,31 @@ struct ContentView: View {
 
     var body: some View {
         MainTabView()
-            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { windowWidth = $0 }
-            .environment(\.isWideLayout, windowWidth >= Self.wideLayoutThreshold)
+            .onGeometryChange(for: WindowMetrics.self) { proxy in
+                WindowMetrics(
+                    width: proxy.size.width,
+                    insets: WindowInsets(
+                        leading: proxy.safeAreaInsets.leading,
+                        trailing: proxy.safeAreaInsets.trailing
+                    )
+                )
+            } action: { metrics = $0 }
+            .environment(\.windowHorizontalInsets, metrics.insets)
+            .environment(\.isWideLayout, WideLayout.isWide(
+                sizeClass: sizeClass,
+                width: metrics.width
+            ))
             .background(ShakeResponder(
                 isEnabled: budgetStore.shakeToHideBalances,
                 onShake: budgetStore.handleDeviceShake
             ))
             .onOpenURL { url in
-                if let tab = Self.tab(forDeepLink: url) {
+                if Self.opensAddTransaction(deepLink: url) {
+                    notificationRouter.pendingAddTransaction = true
+                } else if let tab = Self.tab(forDeepLink: url) {
                     notificationRouter.pendingTabNavigation = tab
+                } else if let route = NotificationRouter.route(deepLink: url) {
+                    Task { await notificationRouter.open(route, in: budgetStore) }
                 }
             }
             .sensoryFeedback(.impact(weight: .medium), trigger: budgetStore.shakeFeedbackTrigger)
@@ -119,12 +145,17 @@ struct ContentView: View {
                         UncategorizedTransactionsView()
                     }
                     .environmentObject(budgetStore)
+                case .tag(let tag):
+                    NavigationStack {
+                        TagTransactionsView(tag: tag)
+                    }
+                    .environmentObject(budgetStore)
                 }
             }
     }
 
     /// The notification's account if it is still open, else the default
-    /// account, else any open account (mirrors `AddTransactionTabView`).
+    /// account, else any open account (mirrors `AddTransactionSheet`).
     private func resolvedAccountId(for prefill: TransactionPrefill) -> String? {
         let openAccounts = budgetStore.accounts.filter { !$0.closed }
         if let id = prefill.accountId, openAccounts.contains(where: { $0.id == id }) {

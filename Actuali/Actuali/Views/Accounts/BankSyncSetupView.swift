@@ -2,9 +2,9 @@ import SwiftUI
 
 private let simpleFINBridgeURL = URL(string: "https://bridge.simplefin.org/")!
 
-/// Bank Sync hub: pick a provider, and set how far back linked accounts
-/// import. The date lives here rather than inside either provider screen so
-/// it stays reachable whether or not a provider is connected or available.
+/// Bank Sync hub: pick a provider, and set how often and how far back linked
+/// accounts import. Both live here rather than inside a provider screen so
+/// they stay reachable whether or not a provider is connected or available.
 struct BankSyncSetupView: View {
     @EnvironmentObject private var budgetStore: BudgetStore
 
@@ -14,6 +14,14 @@ struct BankSyncSetupView: View {
     /// initial assignment from being written back (or from kicking a sync).
     @State private var savedImportStartDay: Int?
     @State private var isBackfilling = false
+    /// The synced `bank-sync-interval` in minutes; nil until loaded, so the
+    /// picker writes nothing before then.
+    @State private var bankSyncInterval: Int?
+    /// Set when Custom is picked, so a custom value that equals a preset
+    /// doesn't fold the fields away (upstream's `choseCustom`).
+    @State private var choseCustomInterval = false
+    /// The custom fields' unit once stepped or picked; nil derives it.
+    @State private var customIntervalUnit: IntervalUnit?
 
     var body: some View {
         List {
@@ -32,6 +40,12 @@ struct BankSyncSetupView: View {
                     Label("SimpleFIN", systemImage: "building.columns")
                 }
                 .accessibilityIdentifier("bankSync.provider.simpleFIN")
+                NavigationLink {
+                    EnableBankingSyncView()
+                } label: {
+                    Label("Enable Banking", systemImage: "building.columns.fill")
+                }
+                .accessibilityIdentifier("bankSync.provider.enableBanking")
             }
             Section {
                 Toggle(String(localized: "Approve Before Importing"), isOn: $budgetStore.stagesBankImports)
@@ -39,11 +53,13 @@ struct BankSyncSetupView: View {
             } footer: {
                 Text(String(localized: "New transactions from a bank sync wait in Review until you approve them. Matches to transactions you already have still apply right away."))
             }
+            automaticSyncSection
             importStartSection
         }
         .navigationTitle("Bank Sync")
         .navigationBarTitleDisplayMode(.inline)
         .task {
+            bankSyncInterval = await budgetStore.bankSyncIntervalMinutes()
             // Starts out .unsupported, so ask before deciding whether Wallet
             // can be offered here at all.
             await budgetStore.refreshAppleWalletAvailability()
@@ -79,6 +95,150 @@ struct BankSyncSetupView: View {
     /// only exists where FinanceKit can actually serve it.
     nonisolated static func showsWalletRow(for availability: AppleWalletAvailability) -> Bool {
         availability != .unsupported
+    }
+
+    // MARK: - Automatic syncing
+
+    /// Upstream's `AutomaticSyncSettings`: the same presets, plus a custom
+    /// value and unit.
+    private var automaticSyncSection: some View {
+        Section {
+            Picker(String(localized: "Frequency"), selection: intervalChoice) {
+                Text(String(localized: "Never")).tag(0)
+                Text(String(localized: "Every 12 hours")).tag(720)
+                Text(String(localized: "Every day")).tag(1440)
+                Text(String(localized: "Every week")).tag(10080)
+                Text(String(localized: "Custom interval")).tag(Self.customIntervalTag)
+            }
+            .disabled(bankSyncInterval == nil)
+            .accessibilityIdentifier("bankSync.interval")
+            if let minutes = bankSyncInterval, showsCustomInterval {
+                let parts = Self.intervalParts(minutes: minutes, unit: customIntervalUnit)
+                let lower = Self.intervalMinutes(value: parts.value - 1, unit: parts.unit)
+                let duration = Duration.seconds(minutes * 60).formatted(
+                    .units(allowed: [parts.unit.durationUnit], width: .wide)
+                )
+                Stepper(
+                    onIncrement: { saveCustomInterval(value: parts.value + 1, unit: parts.unit) },
+                    // nil greys out the minus at the floor rather than leaving
+                    // a button that does nothing.
+                    onDecrement: lower < minutes ? { saveCustomInterval(value: parts.value - 1, unit: parts.unit) } : nil
+                ) {
+                    Text(duration)
+                }
+                // VoiceOver would otherwise read only the duration, with
+                // nothing saying what it adjusts.
+                .accessibilityLabel(String(localized: "Custom interval"))
+                .accessibilityValue(duration)
+                .accessibilityIdentifier("bankSync.interval.value")
+                Picker(String(localized: "Unit"), selection: Binding(
+                    get: { parts.unit },
+                    set: { saveCustomInterval(value: parts.value, unit: $0) }
+                )) {
+                    ForEach(IntervalUnit.allCases, id: \.self) { Text($0.label).tag($0) }
+                }
+                .accessibilityIdentifier("bankSync.interval.unit")
+            }
+        } header: {
+            Text(String(localized: "Automatic Syncing"))
+        } footer: {
+            Text(String(localized: "Linked SimpleFIN and Enable Banking accounts sync when you open Actuali or pull to refresh, once one hasn't synced within this interval. Syncs from Actual and your other devices count too. The setting is shared with Actual."))
+        }
+    }
+
+    private static let presetIntervals = [0, 720, 1440, 10080]
+    private static let customIntervalTag = -1
+
+    private var showsCustomInterval: Bool {
+        guard let bankSyncInterval else { return false }
+        return choseCustomInterval || !Self.presetIntervals.contains(bankSyncInterval)
+    }
+
+    private var intervalChoice: Binding<Int> {
+        Binding(
+            get: { showsCustomInterval ? Self.customIntervalTag : bankSyncInterval ?? 0 },
+            set: { choice in
+                customIntervalUnit = nil
+                choseCustomInterval = choice == Self.customIntervalTag
+                if choseCustomInterval {
+                    // Written on picking it, before any step, so the fields
+                    // show the interval in effect, as upstream does.
+                    let parts = Self.intervalParts(minutes: bankSyncInterval ?? 0)
+                    saveInterval(Self.intervalMinutes(value: parts.value, unit: parts.unit))
+                } else {
+                    saveInterval(choice)
+                }
+            }
+        )
+    }
+
+    private func saveInterval(_ minutes: Int) {
+        guard bankSyncInterval != nil, minutes != bankSyncInterval else { return }
+        bankSyncInterval = minutes
+        Task {
+            do {
+                // Held stepper buttons repeat; only the value they stop on is written.
+                try await budgetStore.setBankSyncIntervalMinutes(minutes, after: .milliseconds(600))
+            } catch {
+                errorMessage = error.localizedDescription
+                bankSyncInterval = await budgetStore.bankSyncIntervalMinutes()
+            }
+        }
+    }
+
+    /// Fields in use stay open, even on a preset value such as 12 hours, and
+    /// keep counting in their unit.
+    private func saveCustomInterval(value: Int, unit: IntervalUnit) {
+        choseCustomInterval = true
+        customIntervalUnit = unit
+        saveInterval(Self.intervalMinutes(value: value, unit: unit))
+    }
+
+    /// Upstream's `BankSyncIntervalUnit`; the raw value is minutes per unit.
+    /// No months or years: they have no fixed length in minutes.
+    enum IntervalUnit: Int, CaseIterable {
+        case minute = 1
+        case hour = 60
+        case day = 1440
+        case week = 10080
+
+        var label: String {
+            switch self {
+            case .minute: String(localized: "Minutes")
+            case .hour: String(localized: "Hours")
+            case .day: String(localized: "Days")
+            case .week: String(localized: "Weeks")
+            }
+        }
+
+        var durationUnit: Duration.UnitsFormatStyle.Unit {
+            switch self {
+            case .minute: .minutes
+            case .hour: .hours
+            case .day: .days
+            case .week: .weeks
+            }
+        }
+    }
+
+    /// Upstream's `minutesToParts`: the largest unit that divides evenly, so
+    /// 120 reads as 2 hours. Anything that isn't an interval starts at 1 hour.
+    /// A `unit` already in use wins while it divides: upstream's field is
+    /// typed, but a stepper re-deriving the unit would turn 59 minutes + 1
+    /// into 1 hour, and the next step into 2 hours.
+    nonisolated static func intervalParts(
+        minutes: Int, unit held: IntervalUnit? = nil
+    ) -> (value: Int, unit: IntervalUnit) {
+        guard minutes > 0 else { return (1, .hour) }
+        let unit = held.flatMap { minutes % $0.rawValue == 0 ? $0 : nil }
+            ?? IntervalUnit.allCases.last { minutes % $0.rawValue == 0 } ?? .minute
+        return (minutes / unit.rawValue, unit)
+    }
+
+    /// Upstream's `partsToMinutes`: at least one of the unit, and never below
+    /// the shortest interval upstream allows.
+    nonisolated static func intervalMinutes(value: Int, unit: IntervalUnit) -> Int {
+        max(max(value, 1) * unit.rawValue, BudgetStore.minimumBankSyncIntervalMinutes)
     }
 
     // MARK: - Import start
@@ -488,109 +648,271 @@ struct SimpleFINSyncView: View {
 
 // MARK: - Shared
 
-/// One provider-side account in a provider screen's list, with the budget
-/// account it's linked to, if any.
-private struct BankRemoteAccountRow: View {
+/// One provider-side account in a provider screen's list: what it is, and
+/// whether it imports into a budget account yet. The open ones carry the
+/// action and the tint and the settled ones stay quiet, so the eye lands on
+/// what is left to do.
+struct BankRemoteAccountRow: View {
     @EnvironmentObject private var budgetStore: BudgetStore
 
     let remote: BankSyncRemoteAccount
+    /// Off where the screen already names the one bank every row belongs to.
+    var showsInstitution = true
 
     var body: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(remote.name)
-                Text(remote.institutionName)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                if let linked = linkedAccountName {
-                    Label(linked, systemImage: "link")
-                        .font(.caption)
-                        .foregroundStyle(.green)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(remote.name)
+                    if showsInstitution {
+                        Text(remote.institutionName)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                if let cents = remote.balanceCents {
+                    Text(budgetStore.displayBalance(cents))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
                 }
             }
-            Spacer()
-            if let cents = remote.balanceCents {
-                Text(budgetStore.displayBalance(cents))
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
+            HStack {
+                if let linked = remote.link(in: budgetStore.bankSyncAccounts) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark")
+                            .fontWeight(.semibold)
+                            .foregroundStyle(.green)
+                            .accessibilityHidden(true)
+                        Text("Imports into \(linked.name)")
+                            .foregroundStyle(.secondary)
+                    }
+                    .font(.subheadline)
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                } else {
+                    Text("Not imported")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    // Drawn as a button though the whole row takes the tap: a
+                    // bare state word reads as nothing to do.
+                    Text("Set Up")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.tint)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background(.tint.opacity(0.15), in: Capsule())
+                }
             }
-            Image(systemName: "chevron.right")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.tertiary)
         }
-    }
-
-    private var linkedAccountName: String? {
-        guard let link = budgetStore.bankSyncAccounts.first(where: {
-            $0.externalAccountId == remote.id && $0.syncSource == remote.source.rawValue
-        }) else { return nil }
-        return link.name
+        // The row sits in a plain button, which only takes taps on what is
+        // drawn; without this the gaps between its parts are dead.
+        .contentShape(Rectangle())
     }
 }
 
-/// Pick what a provider-side account feeds: an account the budget already
-/// has, or a new one created for it.
-struct BankAccountLinkView: View {
+/// The two ways to give a bank account a budget account, as one question with
+/// a screen behind each answer, so nobody reads a form and a list at once to
+/// find theirs. A section for any list inside a navigation stack.
+struct BankAccountLinkChoices: View {
+    let remote: BankSyncRemoteAccount
+    var footer: String?
+    /// Called with the budget account's id once a link succeeded and the
+    /// screen that made it has closed.
+    let onLinked: (String) -> Void
+
+    var body: some View {
+        Section {
+            NavigationLink {
+                BankAccountLinkStep(step: .existing, remote: remote, onLinked: onLinked)
+            } label: {
+                Label("An account already in my budget", systemImage: "link")
+            }
+            .accessibilityIdentifier("bankLink.existing")
+            NavigationLink {
+                BankAccountLinkStep(step: .new, remote: remote, onLinked: onLinked)
+            } label: {
+                Label("A new account", systemImage: "plus.circle")
+            }
+            .accessibilityIdentifier("bankLink.new")
+        } header: {
+            Text("Where should transactions from \(remote.name) go?")
+        } footer: {
+            if let footer {
+                Text(footer)
+            }
+        }
+    }
+}
+
+/// One answer's screen: the budget accounts to pick from, or the form for a
+/// new one.
+private struct BankAccountLinkStep: View {
+    enum Step {
+        case existing, new
+    }
+
     @EnvironmentObject private var budgetStore: BudgetStore
     @Environment(\.dismiss) private var dismiss
 
+    let step: Step
     let remote: BankSyncRemoteAccount
+    let onLinked: (String) -> Void
 
     @State private var newAccountOffBudget = false
     @State private var isWorking = false
     @State private var errorMessage: String?
 
     var body: some View {
+        List {
+            switch step {
+            case .existing: existingAccounts
+            case .new: newAccount
+            }
+        }
+        .disabled(isWorking)
+        .navigationTitle(step == .existing ? Text("Existing account") : Text("New account"))
+        .navigationBarTitleDisplayMode(.inline)
+        .alert("Bank Sync", isPresented: errorAlertBinding) {
+            Button("OK", role: .cancel) { errorMessage = nil }
+        } message: {
+            Text(errorMessage ?? "")
+        }
+    }
+
+    private var newAccount: some View {
+        Section {
+            Toggle("Off budget", isOn: $newAccountOffBudget)
+            Button {
+                link {
+                    try await budgetStore.createAccount(
+                        name: remote.name,
+                        offBudget: newAccountOffBudget,
+                        // No opening balance here: the first sync works it out from
+                        // the bridge's current balance and the history it downloads.
+                        startingBalanceCents: 0
+                    ).id
+                }
+            } label: {
+                Label(String(format: String(localized: "Create “%@”"), remote.name), systemImage: "plus.circle")
+            }
+        } footer: {
+            Text(String(format: String(localized: "Creates a budget account for %@ at %@ and links it. Its opening balance is worked out on the first sync."), remote.name, remote.institutionName))
+        }
+    }
+
+    private var existingAccounts: some View {
+        Section {
+            if linkableAccounts.isEmpty {
+                Text("Every open account is already linked.")
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(linkableAccounts) { account in
+                    Button {
+                        link { account.id }
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(account.name)
+                                if replaceableIds.contains(account.id) {
+                                    Text("Already linked. Linking here replaces that link.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            Text(budgetStore.displayBalance(account.balance))
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                        // A plain button only takes taps on what is drawn.
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        } footer: {
+            // Only where it applies: on a first connection nothing here was
+            // linked before.
+            if linkableAccounts.contains(where: { replaceableIds.contains($0.id) }) {
+                Text("After re-authorizing your bank, choose the account that was linked before to replace its old link.")
+            }
+        }
+    }
+
+    private var replaceableIds: Set<String> {
+        BankAccountLinkView.enableBankingLinkedIds(budgetStore.bankSyncAccounts)
+    }
+
+    private var linkableAccounts: [Account] {
+        BankAccountLinkView.linkableAccounts(
+            accounts: budgetStore.accounts,
+            linked: budgetStore.bankSyncAccounts,
+            remoteSource: remote.source
+        )
+    }
+
+    private var errorAlertBinding: Binding<Bool> {
+        Binding(get: { errorMessage != nil }, set: {
+            if !$0 {
+                errorMessage = nil
+            }
+        })
+    }
+
+    /// Links the budget account `account` yields, then closes this screen
+    /// before reporting: whoever listens may take the row that led here off
+    /// its list.
+    private func link(_ account: @escaping @MainActor () async throws -> String) {
+        isWorking = true
+        Task {
+            defer { isWorking = false }
+            do {
+                let accountId = try await account()
+                try await budgetStore.linkBankAccount(accountId: accountId, to: remote)
+                dismiss()
+                onLinked(accountId)
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+}
+
+/// The sheet a provider screen opens for one of its accounts: where its
+/// transactions go and, once it is linked, a way to stop them.
+struct BankAccountLinkView: View {
+    @EnvironmentObject private var budgetStore: BudgetStore
+    @Environment(\.dismiss) private var dismiss
+
+    let remote: BankSyncRemoteAccount
+    /// Called with the budget account's id once a link succeeded, just before
+    /// the sheet closes. Unlinking doesn't call it.
+    var onLinked: ((String) -> Void)?
+
+    @State private var isWorking = false
+    @State private var errorMessage: String?
+
+    var body: some View {
         NavigationStack {
             List {
-                if let linked = currentLink {
+                BankAccountLinkChoices(remote: remote) { accountId in
+                    onLinked?(accountId)
+                    dismiss()
+                }
+
+                if let linked = remote.link(in: budgetStore.bankSyncAccounts) {
                     Section {
                         Button(role: .destructive) {
-                            perform { try await budgetStore.unlinkBankAccount(accountId: linked.id) }
+                            unlink(linked)
                         } label: {
                             Label(String(format: String(localized: "Unlink from %@"), linked.name), systemImage: "link.badge.plus")
                         }
                     } footer: {
                         Text("Transactions already imported stay in the account.")
-                    }
-                }
-
-                Section {
-                    Toggle("Off budget", isOn: $newAccountOffBudget)
-                    Button {
-                        createAndLink()
-                    } label: {
-                        Label(String(format: String(localized: "Create “%@”"), remote.name), systemImage: "plus.circle")
-                    }
-                } header: {
-                    Text("New account")
-                } footer: {
-                    Text(String(format: String(localized: "Creates a budget account for %@ at %@ and links it. Its opening balance is worked out on the first sync."), remote.name, remote.institutionName))
-                }
-
-                Section("Link to an existing account") {
-                    if linkableAccounts.isEmpty {
-                        Text("Every open account is already linked.")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(linkableAccounts) { account in
-                            Button {
-                                perform {
-                                    try await budgetStore.linkBankAccount(
-                                        accountId: account.id, to: remote
-                                    )
-                                }
-                            } label: {
-                                HStack {
-                                    Text(account.name)
-                                    Spacer()
-                                    Text(budgetStore.displayBalance(account.balance))
-                                        .foregroundStyle(.secondary)
-                                        .monospacedDigit()
-                                }
-                            }
-                            .buttonStyle(.plain)
-                        }
                     }
                 }
             }
@@ -610,17 +932,31 @@ struct BankAccountLinkView: View {
         }
     }
 
-    private var currentLink: BankSyncAccount? {
-        budgetStore.bankSyncAccounts.first {
-            $0.externalAccountId == remote.id && $0.syncSource == remote.source.rawValue
-        }
+    /// The budget accounts fed through Enable Banking.
+    nonisolated static func enableBankingLinkedIds(_ linked: [BankSyncAccount]) -> Set<String> {
+        Set(linked.filter { $0.source == .enableBanking }.map(\.id))
     }
 
     /// Open accounts with no bank feed of their own. An account already linked
     /// to a different bridge account isn't offered — one feed per account.
-    private var linkableAccounts: [Account] {
-        let linkedIds = Set(budgetStore.bankSyncAccounts.map(\.id))
-        return budgetStore.accounts.filter { !$0.closed && !linkedIds.contains($0.id) }
+    /// Enable Banking is the exception: re-authorizing issues new account ids,
+    /// so an account linked through it must stay replaceable. The ones whose
+    /// link has gone stale come first; the healthy ones come last, so one tap
+    /// on a free account never lands on a working link.
+    nonisolated static func linkableAccounts(
+        accounts: [Account],
+        linked: [BankSyncAccount],
+        remoteSource: BankSyncSource
+    ) -> [Account] {
+        let linkedIds = Set(linked.map(\.id))
+        let open = accounts.filter { !$0.closed && !linkedIds.contains($0.id) }
+        guard remoteSource == .enableBanking else { return open }
+        let replaceableIds = enableBankingLinkedIds(linked)
+        let attentionIds = Set(linked.filter { $0.source == .enableBanking && $0.needsAttention }.map(\.id))
+        let replaceableOpen = accounts.filter { !$0.closed && replaceableIds.contains($0.id) }
+        return replaceableOpen.filter { attentionIds.contains($0.id) }
+            + open
+            + replaceableOpen.filter { !attentionIds.contains($0.id) }
     }
 
     private var errorAlertBinding: Binding<Bool> {
@@ -631,25 +967,12 @@ struct BankAccountLinkView: View {
         })
     }
 
-    private func createAndLink() {
-        perform {
-            let account = try await budgetStore.createAccount(
-                name: remote.name,
-                offBudget: newAccountOffBudget,
-                // No opening balance here: the first sync works it out from
-                // the bridge's current balance and the history it downloads.
-                startingBalanceCents: 0
-            )
-            try await budgetStore.linkBankAccount(accountId: account.id, to: remote)
-        }
-    }
-
-    private func perform(_ work: @escaping @MainActor () async throws -> Void) {
+    private func unlink(_ linked: BankSyncAccount) {
         isWorking = true
         Task {
             defer { isWorking = false }
             do {
-                try await work()
+                try await budgetStore.unlinkBankAccount(accountId: linked.id)
                 dismiss()
             } catch {
                 errorMessage = error.localizedDescription

@@ -5,7 +5,6 @@ import SwiftUI
 struct AddTransactionView: View {
     @EnvironmentObject private var budgetStore: BudgetStore
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.isPresented) private var isPresented
     @Environment(\.locale) private var locale
     @Environment(\.scenePhase) private var scenePhase
 
@@ -15,10 +14,9 @@ struct AddTransactionView: View {
     private let onSaved: ((String?) throws -> Void)?
     private let saveOverride: ((BudgetStore.TransactionForm) async throws -> PendingImportApprover.SaveResult)?
     private let reviewRequirements: [PendingImportReviewRequirement]
-    /// Non-nil for the tab-hosted add flow, which gets a fresh focus request
-    /// each time the Add tab is selected. Presented add flows keep their
-    /// existing blank-form autofocus behavior.
-    private let autofocusAmount: Bool?
+    /// Non-nil only in the Quick Add sheet: opens the photo importer, which
+    /// reads receipts and order screenshots into transactions.
+    private let onImportFromPhotos: (() -> Void)?
 
     /// Width of the sign glyph beside the amount, scaled with the glyph's own
     /// text style so it never clips at accessibility sizes. The same width is
@@ -61,9 +59,9 @@ struct AddTransactionView: View {
     /// Set once the user flips Save Location, so the at-home default never
     /// overrides their choice for this entry (GH #845).
     @State private var saveLocationChosen = false
-    /// Bumped per fresh entry and on return to the foreground: the
-    /// tab-hosted form outlives a trip away from Home, and the at-home
-    /// default must follow the phone rather than the last entry.
+    /// Bumped per fresh entry and on return to the foreground: an open form
+    /// outlives a trip away from Home, and the at-home default must follow
+    /// the phone rather than the last entry.
     @State private var homeCheck = 0
     @State private var splitLines: [BudgetStore.SplitLineForm] = []
     /// True while the edit form's "Remove Split" is toggled on an existing
@@ -85,16 +83,16 @@ struct AddTransactionView: View {
         categoryId: String? = nil,
         isIncome: Bool = false,
         cleared: Bool = false,
-        autofocusAmount: Bool? = nil,
         saveOverride: ((BudgetStore.TransactionForm) async throws -> PendingImportApprover.SaveResult)? = nil,
         onSaved: ((String?) throws -> Void)? = nil,
-        reviewRequirements: [PendingImportReviewRequirement] = []
+        reviewRequirements: [PendingImportReviewRequirement] = [],
+        onImportFromPhotos: (() -> Void)? = nil
     ) {
         self.editing = nil
+        self.onImportFromPhotos = onImportFromPhotos
         self.onSaved = onSaved
         self.saveOverride = saveOverride
         self.reviewRequirements = reviewRequirements
-        self.autofocusAmount = autofocusAmount
         _selectedAccountId = State(initialValue: accountId)
         _amount = State(initialValue: amountCents.map { String(format: "%.2f", Double(abs($0)) / 100.0) } ?? "")
         _isInflow = State(initialValue: isIncome)
@@ -117,7 +115,7 @@ struct AddTransactionView: View {
         self.onSaved = nil
         self.saveOverride = nil
         self.reviewRequirements = []
-        self.autofocusAmount = nil
+        self.onImportFromPhotos = nil
 
         let cents = abs(editing.amount)
         let dollars = Double(cents) / 100.0
@@ -136,13 +134,6 @@ struct AddTransactionView: View {
 
     private var isEditing: Bool {
         editing != nil
-    }
-
-    /// Presented flows (edit, account-detail "+", notification prefill) can
-    /// close themselves; the tab-hosted add flow can't. Cancel and post-save
-    /// behavior branch on this.
-    private var canDismiss: Bool {
-        isEditing || isPresented
     }
 
     /// A transfer is a transaction whose payee is another account. An existing
@@ -484,8 +475,11 @@ struct AddTransactionView: View {
             HStack {
                 Label("Category", systemImage: "tag")
                 Spacer()
+                // One line: the name is suggested while the payee or amount
+                // is being typed, and a wrapping one grew the row mid-entry.
                 Text(selectedCategoryName)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
                 Image(systemName: "chevron.right")
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(.tertiary)
@@ -577,7 +571,7 @@ struct AddTransactionView: View {
                             alignment: .center,
                             textStyle: .extraLargeTitle,
                             weight: .bold,
-                            autofocus: autofocusAmount ?? (!isEditing && amount.isEmpty),
+                            autofocus: !isEditing && amount.isEmpty,
                             onToggleSign: toggleDirection,
                             canToggleSign: canToggleDirection
                         )
@@ -612,6 +606,36 @@ struct AddTransactionView: View {
                             .keyboardShortcut(.cancelAction)
                         }
                     }
+                    // Mirrors the close button on the other side of the amount.
+                    .overlay(alignment: .topLeading) {
+                        if let onImportFromPhotos {
+                            Button {
+                                dismissKeyboard()
+                                onImportFromPhotos()
+                            } label: {
+                                // A photo with the sparkles the AI Assistant
+                                // settings and the reading screen use, so
+                                // the button says what reads the photo.
+                                Image(systemName: "photo")
+                                    .font(.footnote.weight(.bold))
+                                    .overlay(alignment: .topTrailing) {
+                                        Image(systemName: "sparkles")
+                                            .font(.caption2.weight(.bold))
+                                            .scaleEffect(0.8)
+                                            .offset(x: 7, y: -6)
+                                    }
+                                    .offset(x: -2, y: 2)
+                                    .foregroundStyle(Color.accentColor)
+                                    .frame(width: closeSize, height: closeSize)
+                                    .background(Color.accentColor.opacity(0.14), in: Circle())
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(String(localized: "Add from Photos"))
+                            .accessibilityIdentifier("addTransaction.importFromPhotos")
+                        }
+                    }
                     .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
                 }
                 .listRowBackground(Color.clear)
@@ -627,6 +651,7 @@ struct AddTransactionView: View {
                             Spacer()
                             Text(budgetStore.accounts.first { $0.id == selectedAccountId }?.name ?? "")
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
                             Image(systemName: "chevron.right")
                                 .font(.footnote.weight(.semibold))
                                 .foregroundStyle(.tertiary)
@@ -662,6 +687,7 @@ struct AddTransactionView: View {
                             } else if !payeeName.isEmpty {
                                 Text(payeeName)
                                     .foregroundStyle(.primary)
+                                    .lineLimit(1)
                             }
                         }
                         .contentShape(Rectangle()) // Ensures the whole row is tappable
@@ -881,9 +907,9 @@ struct AddTransactionView: View {
             // header; 8pt keeps the first section off the status bar. Edits
             // have a title up there and keep the stock inset.
             .contentMargins(.top, isEditing ? nil : 8, for: .scrollContent)
-            // Only edits carry a title. Every add flow, tab or sheet, opens
-            // on the amount alone: the sheet's close button sits beside it,
-            // so a title bar would only push the form down.
+            // Only edits carry a title. Every add flow opens on the amount
+            // alone: the sheet's close button sits beside it, so a title bar
+            // would only push the form down.
             .navigationDestination(isPresented: $showCategoryPicker) {
                 CategoryPickerView(
                     selectedCategoryId: $selectedCategoryId,
@@ -903,6 +929,10 @@ struct AddTransactionView: View {
             .navigationBarTitleDisplayMode(isEditing ? .automatic : .inline)
             .listSectionSpacing(.compact)
             .scrollDismissesKeyboard(.interactively)
+            // The split's "left to assign" line comes and goes as amounts
+            // are typed; eased, it stops knocking the rows under it about.
+            .animation(AppAnimation.appearance, value: splitRemainingCents == 0)
+            .animation(AppAnimation.appearance, value: hasBlankSplitLine)
             .toolbar {
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
@@ -946,17 +976,8 @@ struct AddTransactionView: View {
         }
     }
 
-    /// Any presented flow (edit, account-detail "+", notification prefill)
-    /// closes on Cancel; the tab-hosted add flow has nothing to dismiss to, so
-    /// Cancel discards the entry and returns to the user's Start Page instead
-    /// (GH #281).
     private func cancelEntry() {
-        if canDismiss {
-            dismiss()
-        } else {
-            resetForm()
-            NotificationRouter.shared.pendingTabNavigation = StartTab.persisted.tabTag
-        }
+        dismiss()
     }
 
     /// Load a split parent's children as editable lines. Inherited payees
@@ -1212,18 +1233,7 @@ struct AddTransactionView: View {
                 try await budgetStore.saveTransaction(form, editing: editing)
             }
             try onSaved?(savedTransactionId)
-            if canDismiss {
-                // Presented flows (edit, account-detail "+", notification
-                // prefill) close; the account-detail host is already the
-                // saved transaction's list.
-                dismiss()
-            } else {
-                // The tab-hosted flow has nothing to dismiss: reset for the
-                // next entry and route to the saved transaction's account
-                // list so every add flow lands on the relevant list.
-                resetForm()
-                NotificationRouter.shared.pendingSavedTransactionAccount = selectedAccountId
-            }
+            dismiss()
         } catch {
             errorMessage = PendingImportApprover.localizedErrorMessage(
                 for: error, locale: locale
@@ -1267,7 +1277,7 @@ struct AddTransactionView: View {
             )
             try await budgetStore.createSchedule(fields: fields)
 
-            // Keep the confirmation visible in both tab-hosted and presented flows.
+            // Reset first: it clears the confirmation set below.
             resetForm()
             scheduleConfirmation = String(
                 localized: "Schedule created for \(dateText)",
@@ -1509,6 +1519,8 @@ private struct SplitLineRow: View {
             NoteLinkRows(text: line.notes)
                 .font(.subheadline)
         }
+        // The "Use remaining" offer leaves on the first digit typed.
+        .animation(AppAnimation.appearance, value: line.amount.isEmpty)
         .sheet(isPresented: $showCategoryPicker) {
             NavigationStack {
                 CategoryPickerView(
@@ -1542,13 +1554,14 @@ private struct SplitLineRow: View {
 ///
 /// `textStyle` picks the Dynamic Type text style the font scales from.
 ///
-/// The keypad (`AmountKeypadView`) also carries +, −, × and ÷ for quick
-/// math: typing 12.50, then +, then 6.00 shows "12.50 + 6.00" in the field
-/// and collapses to "18.50" when editing ends. Evaluation is strictly
-/// left-to-right with no operator precedence — this is an entry aid, not a
-/// calculator. The binding always holds the plain evaluated decimal, never
-/// the expression, so a save taken mid-expression (⌘Return on a hardware
-/// keyboard doesn't end editing) still commits a parseable amount.
+/// The amount-entry controls also carry +, −, × and ÷ for quick math: typing
+/// 12.50, then +, then 6.00 shows "12.50 + 6.00" in the field and collapses
+/// to "18.50" when editing ends. In compact mode the operators live in the
+/// accessory row; calculator mode puts them on the keypad. Evaluation is
+/// strictly left-to-right with no operator precedence — this is an entry aid,
+/// not a calculator. The binding always holds the plain evaluated decimal,
+/// never the expression, so a save taken mid-expression (⌘Return on a
+/// hardware keyboard doesn't end editing) still commits a parseable amount.
 struct AmountInputField: UIViewRepresentable {
     @EnvironmentObject private var budgetStore: BudgetStore
     @Binding var text: String
@@ -1593,6 +1606,7 @@ struct AmountInputField: UIViewRepresentable {
 
     func makeUIView(context: Context) -> UITextField {
         let field = AutofocusTextField()
+        field.accessibilityIdentifier = "amountInputField"
         field.wantsAutofocus = autofocus
         field.placeholder = budgetStore.numberFormat.format(
             number: NSNumber(value: 0), wholeUnits: conventionalAmountEntry, currencyCode: nil
@@ -1617,18 +1631,103 @@ struct AmountInputField: UIViewRepresentable {
         field.inputAssistantItem.leadingBarButtonGroups = []
         field.inputAssistantItem.trailingBarButtonGroups = []
         let coordinator = context.coordinator
-        field.inputView = AmountKeypadView(
-            decimalSeparator: budgetStore.numberFormat.decimalSeparator,
-            onType: { [weak coordinator] in coordinator?.type($0) },
-            onOperator: { [weak coordinator] in coordinator?.pushOperator($0) },
-            onToggleSign: allowsNegative || onToggleSign != nil ? { [weak coordinator] in coordinator?.toggleSign() } : nil,
-            onDone: { [weak field] in field?.resignFirstResponder() }
+        coordinator.textField = field
+        configureKeyboard(
+            for: field,
+            coordinator: coordinator,
+            useCalculatorKeypad: budgetStore.useCalculatorKeypad,
+            decimalSeparator: budgetStore.numberFormat.decimalSeparator
         )
-        context.coordinator.textField = field
-        context.coordinator.numberFormat = budgetStore.numberFormat
+        coordinator.numberFormat = budgetStore.numberFormat
         context.coordinator.sync(fromDisplay: text)
         context.coordinator.renderDisplay(to: field)
         return field
+    }
+
+    func configureKeyboard(
+        for field: UITextField,
+        coordinator: Coordinator,
+        useCalculatorKeypad: Bool,
+        decimalSeparator: String
+    ) {
+        coordinator.signButton = nil
+
+        if useCalculatorKeypad {
+            field.inputAccessoryView = nil
+            field.inputView = AmountKeypadView(
+                decimalSeparator: decimalSeparator,
+                onType: { [weak coordinator] in coordinator?.type($0) },
+                onOperator: { [weak coordinator] in coordinator?.pushOperator($0) },
+                onToggleSign: allowsNegative || onToggleSign != nil ? { [weak coordinator] in coordinator?.toggleSign() } : nil,
+                onDone: { [weak field] in field?.resignFirstResponder() }
+            )
+            return
+        }
+
+        // The compact keypad keeps arithmetic, sign and Done actions in the
+        // accessory row while preserving a three-column decimal layout.
+        field.inputView = DecimalAmountKeypadView(
+            decimalSeparator: decimalSeparator,
+            onType: { [weak coordinator] in coordinator?.type($0) }
+        )
+
+        let toolbar = UIToolbar(frame: CGRect(x: 0, y: 0, width: 100, height: 44))
+        var items: [UIBarButtonItem] = []
+        if allowsNegative || onToggleSign != nil {
+            let item = Self.keyItem(
+                symbol: "plus.forwardslash.minus",
+                label: String(localized: "Flip sign")
+            ) { [weak coordinator] in
+                coordinator?.toggleSign()
+            }
+            coordinator.signButton = item.customView as? UIButton
+            coordinator.signButton?.isEnabled = canToggleSign
+            items.append(item)
+        }
+        for op in Coordinator.Operator.allCases {
+            items.append(Self.keyItem(
+                symbol: op.symbolName,
+                label: op.accessibilityLabel
+            ) { [weak coordinator] in
+                coordinator?.pushOperator(op)
+            })
+        }
+        items.append(UIBarButtonItem(barButtonSystemItem: .flexibleSpace, target: nil, action: nil))
+        let doneStyle: UIBarButtonItem.Style = if #available(iOS 26, *) {
+            .prominent
+        } else {
+            .done
+        }
+        items.append(UIBarButtonItem(
+            title: String(localized: "Done"),
+            style: doneStyle,
+            target: field,
+            action: #selector(UIResponder.resignFirstResponder)
+        ))
+        toolbar.items = items
+        toolbar.sizeToFit()
+        toolbar.frame.size.height += 4
+        toolbar.autoresizingMask = [.flexibleWidth]
+        toolbar.accessibilityIdentifier = "amountKeypad.accessory"
+        field.inputAccessoryView = toolbar
+    }
+
+    private static func keyItem(
+        symbol: String,
+        label: String,
+        action: @escaping @MainActor () -> Void
+    ) -> UIBarButtonItem {
+        var configuration = UIButton.Configuration.plain()
+        configuration.image = UIImage(systemName: symbol)
+        // Six keys plus the Done pill only fit a 375 pt bar (iPhone 13 mini)
+        // with tight insets; the default ones push Done into an overflow
+        // menu up to 402 pt (GH #746).
+        configuration.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 6, bottom: 8, trailing: 6)
+        let button = UIButton(configuration: configuration, primaryAction: UIAction { _ in
+            action()
+        })
+        button.accessibilityLabel = label
+        return UIBarButtonItem(customView: button)
     }
 
     func updateUIView(_ uiView: UITextField, context: Context) {
@@ -1636,10 +1735,23 @@ struct AmountInputField: UIViewRepresentable {
         let formatChanged = context.coordinator.numberFormat != budgetStore.numberFormat
         context.coordinator.numberFormat = budgetStore.numberFormat
         context.coordinator.parent = self
+        if budgetStore.useCalculatorKeypad != (uiView.inputView is AmountKeypadView) {
+            configureKeyboard(
+                for: uiView,
+                coordinator: context.coordinator,
+                useCalculatorKeypad: budgetStore.useCalculatorKeypad,
+                decimalSeparator: budgetStore.numberFormat.decimalSeparator
+            )
+            if uiView.isFirstResponder {
+                uiView.reloadInputViews()
+            }
+        }
         (uiView.inputView as? AmountKeypadView)?.isSignEnabled = canToggleSign
+        context.coordinator.signButton?.isEnabled = canToggleSign
 
         if formatChanged {
             (uiView.inputView as? AmountKeypadView)?.decimalSeparator = budgetStore.numberFormat.decimalSeparator
+            (uiView.inputView as? DecimalAmountKeypadView)?.decimalSeparator = budgetStore.numberFormat.decimalSeparator
             uiView.placeholder = budgetStore.numberFormat.format(
                 number: NSNumber(value: 0),
                 wholeUnits: conventionalAmountEntry,
@@ -1708,6 +1820,7 @@ struct AmountInputField: UIViewRepresentable {
 
         var parent: AmountInputField
         weak var textField: UITextField?
+        weak var signButton: UIButton?
         /// The last value written to the binding, so `updateUIView` can tell
         /// an outside change from the field's own echo.
         private(set) var lastPublishedText: String?
@@ -2093,6 +2206,11 @@ struct CategoryPickerView: View {
     @State private var searchFocused = false
     @State private var balances: [String: Int] = [:]
 
+    /// Balances were asked for and haven't arrived yet.
+    nonisolated static func awaitsBalances(month: String?, loaded: [String: Int]) -> Bool {
+        month != nil && loaded.isEmpty
+    }
+
     /// Available balance per category, hidden ones included because the
     /// browse list shows hidden categories in visible groups. Income
     /// categories have no envelope balance, so they get none.
@@ -2140,6 +2258,13 @@ struct CategoryPickerView: View {
                                         .font(.subheadline)
                                         .foregroundStyle(balanceColor(for: balance))
                                         .accessibilityIdentifier("categoryPicker.balance.\(category.id)")
+                                } else if Self.awaitsBalances(month: balanceMonth, loaded: balances) {
+                                    // Holds the column until the balances
+                                    // load, so they don't push names onto a
+                                    // second line as they arrive.
+                                    Text(budgetStore.displayBalance(0))
+                                        .font(.subheadline)
+                                        .hidden()
                                 }
                                 if selectedCategoryId == category.id {
                                     Image(systemName: "checkmark")
@@ -2150,6 +2275,10 @@ struct CategoryPickerView: View {
                     }
                 }
             }
+
+            if filteredGroups.isEmpty, !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                ContentUnavailableView.search(text: searchText)
+            }
         }
         .navigationTitle("Category")
         .tint(.primary)
@@ -2157,7 +2286,6 @@ struct CategoryPickerView: View {
         .safeAreaInset(edge: .top, spacing: 0) {
             PickerSearchBar(text: $searchText, clearButtonIdentifier: "categoryPicker.clearSearch") {
                 CategorySearchField(text: $searchText, isFocused: $searchFocused)
-                    .frame(height: 36)
             }
         }
         // The navigation transition must settle before UIKit can claim the
@@ -2202,7 +2330,7 @@ struct CategoryPickerView: View {
 /// The native `.searchFocused` path did not present the keyboard for this
 /// navigation destination on the deployment-floor simulator, so this field
 /// owns the first-responder request directly.
-private struct CategorySearchField: UIViewRepresentable {
+struct CategorySearchField: UIViewRepresentable {
     @Binding var text: String
     @Binding var isFocused: Bool
 
@@ -2213,8 +2341,12 @@ private struct CategorySearchField: UIViewRepresentable {
     func makeUIView(context: Context) -> AmountInputField.AutofocusTextField {
         let field = AmountInputField.AutofocusTextField()
         field.placeholder = String(localized: "Search categories")
+        // Match the SwiftUI `TextField` the payee and account pickers put in
+        // the same bar: body text that follows Dynamic Type.
+        field.font = .preferredFont(forTextStyle: .body)
+        field.adjustsFontForContentSizeCategory = true
         field.accessibilityIdentifier = "categoryPicker.search"
-        field.autocapitalizationType = .words
+        field.autocapitalizationType = .none
         field.autocorrectionType = .no
         field.returnKeyType = .done
         field.delegate = context.coordinator
@@ -2225,6 +2357,17 @@ private struct CategorySearchField: UIViewRepresentable {
         )
         field.wantsAutofocus = isFocused
         return field
+    }
+
+    /// Fill the bar's width but stay one text line tall, as a SwiftUI
+    /// `TextField` does; a bare UIKit field would take all proposed height.
+    func sizeThatFits(
+        _ proposal: ProposedViewSize,
+        uiView: AmountInputField.AutofocusTextField,
+        context _: Context
+    ) -> CGSize? {
+        let fitting = uiView.intrinsicContentSize
+        return CGSize(width: proposal.width ?? fitting.width, height: fitting.height)
     }
 
     func updateUIView(_ uiView: AmountInputField.AutofocusTextField, context: Context) {

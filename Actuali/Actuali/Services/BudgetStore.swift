@@ -399,8 +399,23 @@ final class BudgetStore: ObservableObject {
     @Published var accountGroups: [AccountGroup] = []
     @Published var transactions: [Transaction] = []
     /// How many transactions still need a category (drives the Budget tab
-    /// link to UncategorizedTransactionsView).
-    @Published var uncategorizedCount: Int = 0
+    /// link to UncategorizedTransactionsView, and the opt-in app icon badge).
+    @Published var uncategorizedCount: Int = 0 {
+        didSet {
+            // No oldValue guard: each launch starts at 0, so a load that reads
+            // 0 must still clear a badge iOS kept from the last session.
+            // Chained so writes land in order; the system call runs off-actor.
+            let count = uncategorizedCount
+            badgeWrite = Task { [previous = badgeWrite] in
+                await previous?.value
+                await AppIconBadge.update(count: count)
+            }
+        }
+    }
+
+    /// Tail of the badge-write chain; awaited by syncInBackground and tests.
+    private(set) var badgeWrite: Task<Void, Never>?
+
     @Published var categoryGroups: [CategoryGroup] = []
     @Published var payees: [Payee] = []
     @Published var tags: [Tag] = [] {
@@ -528,6 +543,8 @@ final class BudgetStore: ObservableObject {
     /// `currentBudgetMonth` (which follows whatever month BudgetView is
     /// browsing) so the widget never publishes historical balances.
     var widgetBudgetMonth: BudgetMonth?
+    /// widgetBudgetMonth's comparison figures — see monthToDateSpending.
+    var widgetMonthToDateSpending: MonthToDateSpending?
 
     /// Where publishWidgetSnapshot() writes; injectable for tests. nil when
     /// the build's provisioning lacks the app group.
@@ -719,6 +736,15 @@ final class BudgetStore: ObservableObject {
         }
     }
 
+    /// Whether Budget, Accounts and Reports float an add-transaction button.
+    /// The Home Screen quick action and the widget link open the form whatever
+    /// this says. Persisted to UserDefaults, defaults to on.
+    @Published var showsQuickAddButton: Bool = true {
+        didSet {
+            UserDefaults.standard.set(showsQuickAddButton, forKey: "showsQuickAddButton")
+        }
+    }
+
     /// How the Budget tab lays out its summary and category rows
     /// (actios-96wa). Persisted to UserDefaults; defaults to the clean
     /// card look from the App Store screenshots.
@@ -811,6 +837,8 @@ final class BudgetStore: ObservableObject {
                 showInverseBudgetProgressBars,
                 forKey: "showInverseBudgetProgressBars"
             )
+            // The widgets' category bars run the same way as the Budget tab's.
+            publishWidgetSnapshot()
         }
     }
 
@@ -822,6 +850,8 @@ final class BudgetStore: ObservableObject {
                 hiddenBudgetProgressCategoryIDs.sorted(),
                 forKey: "hiddenBudgetProgressCategoryIDs"
             )
+            // A bar hidden here is hidden on the widgets too.
+            publishWidgetSnapshot()
         }
     }
 
@@ -848,20 +878,6 @@ final class BudgetStore: ObservableObject {
     /// Device-local presentation preferences, shared across budgets like the
     /// existing show/hide presentation toggles.
     private static let categoryStatusDotColorsDefaultsKey = "categoryStatusDotColors"
-
-    /// Colors persist as JSON RGBA components in extended sRGB — exactly what
-    /// `UIColor.getRed` returns for any color a picker can produce, including
-    /// out-of-sRGB-gamut Display P3 picks (components outside 0...1 are legal).
-    private struct CategoryStatusDotColorComponents: Codable {
-        let red: Double
-        let green: Double
-        let blue: Double
-        let alpha: Double
-
-        var isFinite: Bool {
-            [red, green, blue, alpha].allSatisfy(\.isFinite)
-        }
-    }
 
     private static func colorComponents(from data: Data) -> CategoryStatusDotColorComponents? {
         guard let components = try? JSONDecoder().decode(CategoryStatusDotColorComponents.self, from: data),
@@ -902,16 +918,33 @@ final class BudgetStore: ObservableObject {
     @Published private var categoryStatusDotColors: [String: Data] = [:] {
         didSet {
             persistCategoryStatusDotColors()
+            // The widgets draw the progress bars in these colors too. A
+            // ColorPicker drag sets one on every tick, so they get a single
+            // snapshot once it settles rather than a rebuild per tick.
+            statusColorWidgetPublish?.cancel()
+            statusColorWidgetPublish = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(300))
+                guard !Task.isCancelled else { return }
+                self?.publishWidgetSnapshot()
+            }
         }
     }
 
+    /// The pending widget publish after a status color change; tests await it.
+    private(set) var statusColorWidgetPublish: Task<Void, Never>?
+
     func categoryStatusDotColor(for state: CategoryProgressState) -> Color {
-        guard let data = categoryStatusDotColors[state.rawValue],
-              let components = Self.colorComponents(from: data) else {
+        let components = categoryStatusDotColors[state.rawValue].flatMap(Self.colorComponents(from:))
+        if components == nil {
             logger.debug("Invalid persisted category status color for \(state.rawValue, privacy: .public)")
-            return state.tint
         }
-        return Color(.sRGB, red: components.red, green: components.green, blue: components.blue, opacity: components.alpha)
+        return state.color(custom: components)
+    }
+
+    /// The custom status colors, by CategoryProgressState raw value, for the
+    /// widget snapshot; states the user hasn't changed are absent.
+    var customCategoryStatusColors: [String: CategoryStatusDotColorComponents] {
+        categoryStatusDotColors.compactMapValues(Self.colorComponents(from:))
     }
 
     func setCategoryStatusDotColor(_ color: Color, for state: CategoryProgressState) {
@@ -998,6 +1031,14 @@ final class BudgetStore: ObservableObject {
     @Published var conventionalAmountEntry: Bool = false {
         didSet {
             UserDefaults.standard.set(conventionalAmountEntry, forKey: "conventionalAmountEntry")
+        }
+    }
+
+    /// Whether amount fields use the four-column calculator keypad instead
+    /// of the compact decimal keypad. Persisted to UserDefaults, defaults off.
+    @Published var useCalculatorKeypad = false {
+        didSet {
+            UserDefaults.standard.set(useCalculatorKeypad, forKey: "useCalculatorKeypad")
         }
     }
 
@@ -1315,8 +1356,9 @@ final class BudgetStore: ObservableObject {
         }
     }
 
-    /// Transient toast text ("Posted N scheduled transaction(s)"), cleared
-    /// automatically a few seconds after being set. Nil = no toast.
+    /// Transient toast text ("Posted N scheduled transaction(s)", what a
+    /// photo import saved), set through `showNotice` and cleared
+    /// automatically a few seconds later. Nil = no toast.
     @Published var schedulePostNotice: String?
 
     /// Count the Budget tab badge displays: the current month's overspent
@@ -2750,13 +2792,21 @@ final class BudgetStore: ObservableObject {
     }
     #endif
 
+    static func loadPersistedBool(
+        _ key: String,
+        default defaultValue: Bool,
+        from defaults: UserDefaults
+    ) -> Bool {
+        defaults.object(forKey: key) == nil ? defaultValue : defaults.bool(forKey: key)
+    }
+
     private init() {
         let defaults = UserDefaults.standard
         // Read stored Bool values and UI-test `YES`/`NO` launch overrides through the
         // same path. We migrated from `as? Bool` because NSArgumentDomain exposes those
         // overrides as strings; checking for existence first preserves non-false defaults.
         func persistedBool(_ key: String, default defaultValue: Bool) -> Bool {
-            defaults.object(forKey: key) == nil ? defaultValue : defaults.bool(forKey: key)
+            Self.loadPersistedBool(key, default: defaultValue, from: defaults)
         }
 
         // Restore saved state. Preferences restore through the Published
@@ -2806,6 +2856,7 @@ final class BudgetStore: ObservableObject {
             _appearanceMode = Published(initialValue: mode)
         }
         _startTab = Published(initialValue: StartTab.persisted)
+        _showsQuickAddButton = Published(initialValue: persistedBool("showsQuickAddButton", default: true))
         _budgetDisplayStyle = Published(initialValue: BudgetDisplayStyle.resolved(
             from: defaults.string(forKey: "budgetDisplayStyle")
         ))
@@ -2866,6 +2917,9 @@ final class BudgetStore: ObservableObject {
         )
         _conventionalAmountEntry = Published(
             initialValue: persistedBool("conventionalAmountEntry", default: false)
+        )
+        _useCalculatorKeypad = Published(
+            initialValue: persistedBool("useCalculatorKeypad", default: false)
         )
         _suggestCategoryFromPayeeHistory = Published(
             initialValue: persistedBool("suggestCategoryFromPayeeHistory", default: true)
@@ -2958,6 +3012,9 @@ final class BudgetStore: ObservableObject {
     private init(forPreview mode: PreviewMode) {
         switch mode {
         case .loadPersistedPreferences:
+            _showsQuickAddButton = Published(
+                initialValue: Self.loadPersistedBool("showsQuickAddButton", default: true, from: UserDefaults.standard)
+            )
             _categoryStatusDotColors = Published(
                 initialValue: Self.loadCategoryStatusDotColors(from: UserDefaults.standard)
             )
@@ -3359,6 +3416,7 @@ final class BudgetStore: ObservableObject {
         requestedBudgetMonth = nil
         currentBudgetMonth = nil
         widgetBudgetMonth = nil
+        widgetMonthToDateSpending = nil
         accounts = []
         accountGroups = []
         transactions = []
@@ -3872,6 +3930,10 @@ final class BudgetStore: ObservableObject {
             let fetchedWidgetBudgetMonth = displayedMonth == currentMonth
                 ? fetchedBudgetMonth
                 : try await openedDb.fetchBudgetMonth(month: currentMonth)
+            // A failed comparison read only drops the comparison, not the load.
+            let fetchedWidgetMonthToDate = try? await Self.monthToDateSpending(
+                in: openedDb, categoryIds: fetchedWidgetBudgetMonth.categoryBudgets.map(\.categoryId), now: Date()
+            )
             #if DEBUG
             await budgetMonthsFetchedForTesting?()
             #endif
@@ -3961,6 +4023,7 @@ final class BudgetStore: ObservableObject {
                 requestedBudgetMonth = displayedMonth
                 currentBudgetMonth = fetchedBudgetMonth
             }
+            widgetMonthToDateSpending = fetchedWidgetMonthToDate
             widgetBudgetMonth = fetchedWidgetBudgetMonth
             publishSchedules(fetchedSchedules ?? ([], [:], [:]))
             schedulesLoaded = true
@@ -4138,6 +4201,7 @@ final class BudgetStore: ObservableObject {
                 currentBudgetMonth = nil
                 budgetType = .envelope
                 widgetBudgetMonth = nil
+                widgetMonthToDateSpending = nil
                 accounts = []
                 accountGroups = []
                 transactions = []
@@ -4289,6 +4353,10 @@ final class BudgetStore: ObservableObject {
             } else {
                 try await database.fetchBudgetMonth(month: currentMonth)
             }
+            // A failed comparison read only drops the comparison, not the refresh.
+            let fetchedWidgetMonthToDate = try? await Self.monthToDateSpending(
+                in: database, categoryIds: fetchedWidgetBudgetMonth.categoryBudgets.map(\.categoryId), now: Date()
+            )
             // Re-read here as well as on load: a sync can bring in a changed
             // upcoming window, and the status badges below are computed from it.
             let fetchedUpcomingLength = try await database.fetchUpcomingScheduledTransactionLength()
@@ -4365,6 +4433,7 @@ final class BudgetStore: ObservableObject {
             if requestedBudgetMonth == displayedMonth {
                 assignIfChanged(\.currentBudgetMonth, fetchedBudgetMonth)
             }
+            widgetMonthToDateSpending = fetchedWidgetMonthToDate
             widgetBudgetMonth = fetchedWidgetBudgetMonth
             assignIfChanged(\.upcomingScheduledTransactionLength, fetchedUpcomingLength)
             // A flag whose write was in flight at any point during these
@@ -4514,7 +4583,7 @@ final class BudgetStore: ObservableObject {
 
         // Create new payee
         let newPayee = Payee(
-            id: UUID().uuidString,
+            id: UUID().uuidString.lowercased(),
             name: name,
             transferAccountId: nil,
             tombstone: false
@@ -4821,7 +4890,7 @@ final class BudgetStore: ObservableObject {
         let sortOrder = Int(Date().timeIntervalSince1970 * 1000)
 
         let account = Account(
-            id: UUID().uuidString,
+            id: UUID().uuidString.lowercased(),
             name: trimmedName,
             type: type,
             offBudget: offBudget,
@@ -4831,7 +4900,7 @@ final class BudgetStore: ObservableObject {
         )
 
         let transferPayee = Payee(
-            id: UUID().uuidString,
+            id: UUID().uuidString.lowercased(),
             name: "",
             transferAccountId: account.id,
             tombstone: false
@@ -4914,7 +4983,7 @@ final class BudgetStore: ObservableObject {
         let group: CategoryGroup
         do {
             group = try await syncClient.createCategoryGroup(
-                id: UUID().uuidString,
+                id: UUID().uuidString.lowercased(),
                 name: trimmedName
             )
         } catch let error as BudgetDatabase.CategoryWriteError {
@@ -4944,7 +5013,7 @@ final class BudgetStore: ObservableObject {
         let category: Category
         do {
             category = try await syncClient.createCategory(
-                id: UUID().uuidString,
+                id: UUID().uuidString.lowercased(),
                 name: trimmedName,
                 categoryGroupId: groupId
             )
@@ -5159,6 +5228,8 @@ final class BudgetStore: ObservableObject {
     func fetchTransactions(
         accountId: String? = nil,
         accountIds: [String]? = nil,
+        startDate: Int? = nil,
+        endDate: Int? = nil,
         limit: Int = BudgetDatabase.transactionPageSize,
         offset: Int = 0,
         search: String? = nil,
@@ -5168,6 +5239,7 @@ final class BudgetStore: ObservableObject {
         do {
             return try await database?.fetchTransactions(
                 accountId: accountId, accountIds: accountIds,
+                startDate: startDate, endDate: endDate,
                 limit: limit, offset: offset, search: search,
                 statusFilter: statusFilter,
                 runningBalanceStartingAt: runningBalanceStartingAt
@@ -5549,6 +5621,11 @@ final class BudgetStore: ObservableObject {
             summary(locale: .autoupdatingCurrent, bundle: .main)
         }
 
+        /// `summary` on one line, for a toast or a footer.
+        var oneLineSummary: String {
+            summary.replacingOccurrences(of: "\n\n", with: " ")
+        }
+
         func summary(locale: Locale, bundle: Bundle) -> String {
             var lines: [String] = []
             if added > 0 {
@@ -5666,16 +5743,16 @@ final class BudgetStore: ObservableObject {
     /// `bankSyncSummary` when something went wrong. The button-shaped entry
     /// point — `syncBankAccounts` is the one that throws.
     func runBankSync(accountIds: [String] = []) async {
-        // A tap that lands while a sync is already running does nothing — the
-        // running sync posts its own summary, which would otherwise be
-        // clobbered by this call's empty one.
+        // A tap that lands while a sync is already running does nothing: this
+        // call's empty result would read as nothing new, or clobber the
+        // running sync's own summary.
         guard !isBankSyncing else { return }
         do {
             let result = try await syncBankAccounts(accountIds: accountIds)
             if result.problems.isEmpty {
                 showBankSyncNotice(BankSyncNotice(
                     // One line: the toast is a capsule.
-                    text: result.summary.replacingOccurrences(of: "\n\n", with: " "),
+                    text: result.oneLineSummary,
                     offersReview: result.staged > 0
                         || result.importedTransactions.contains { unreviewedTransactions[$0.id] != nil }
                         || result.matchedTransactions.keys.contains { unreviewedTransactions[$0] != nil }
@@ -5708,6 +5785,160 @@ final class BudgetStore: ObservableObject {
     /// Every account the active connection covers, for the linking screen.
     func fetchBankAccounts() async throws -> [SimpleFINAccount] {
         try await makeBankSyncProvider().accounts()
+    }
+
+    func enableBankingStatus() async throws -> Bool? {
+        try await serverClient.enableBankingStatus()
+    }
+
+    /// When each linked account was last linked, keyed by budget account id.
+    func bankLinkDates() async -> [String: Date] {
+        await (try? database?.fetchBankLinkDates()) ?? [:]
+    }
+
+    func enableBankingRedirectURL() async -> URL? {
+        await serverClient.enableBankingRedirectURL()
+    }
+
+    func enableBankingBanks(country: String) async throws -> [EnableBankingBank] {
+        try await serverClient.enableBankingBanks(country: country)
+    }
+
+    func startEnableBankingAuthorization(
+        bank: EnableBankingBank,
+        psuType: String
+    ) async throws -> EnableBankingAuthorization {
+        try await serverClient.enableBankingStartAuthorization(bank: bank, psuType: psuType)
+    }
+
+    private static let enableBankingPollPause: Duration = .seconds(1)
+    private static let enableBankingPollDeadline: Duration = .seconds(600)
+    /// Just under the session's 300 s resource cap; the last poll is capped
+    /// at the time left instead.
+    private static let enableBankingPollRequestTimeout: Duration = .seconds(280)
+
+    /// Whether asking the server again can still get an answer. Approval often
+    /// happens in a banking app, so iOS suspends this app and the open request
+    /// dies; a reverse proxy in front of the server (nginx closes at 60 s,
+    /// Cloudflare at 100 s) can also end it with a gateway status while the
+    /// person is still at their bank. Anything else (a TLS or certificate
+    /// failure, a bad URL, any other HTTP status) won't change on a retry.
+    private static func isRecoverablePollFailure(_ error: any Error) -> Bool {
+        switch error {
+        case ActualServerError.networkError(let error as URLError):
+            [
+                .timedOut, .networkConnectionLost, .notConnectedToInternet, .cannotConnectToHost,
+                .cannotFindHost, .dnsLookupFailed, .dataNotAllowed,
+            ].contains(error.code)
+        case ActualServerError.httpError(let statusCode, _):
+            [408, 502, 503, 504, 524].contains(statusCode)
+        default:
+            false
+        }
+    }
+
+    /// Waits for the person to finish at their bank, which can take minutes.
+    /// The server keeps a finished result for 30 s, so asking again after a
+    /// dropped request, a gateway timeout or a client-side timeout (280 s)
+    /// usually still collects it (see `isRecoverablePollFailure`). Anything
+    /// else, including cancellation, propagates. The deadline is checked before
+    /// every poll and caps that poll's timeout, so a request can't outlive it.
+    func awaitEnableBankingAuthorization(state: String) async throws -> [BankSyncRemoteAccount] {
+        let deadline = ContinuousClock.now.advanced(by: Self.enableBankingPollDeadline)
+        while true {
+            let remaining = ContinuousClock.now.duration(to: deadline)
+            guard remaining > .zero else { throw EnableBankingAuthError.timedOut }
+            do {
+                return try await serverClient.enableBankingPollAuthorization(
+                    state: state,
+                    timeout: min(Self.enableBankingPollRequestTimeout, remaining) / .seconds(1)
+                ).map(\.remoteAccount)
+            } catch where Self.isRecoverablePollFailure(error) {
+                // Also ends the loop if the task is cancelled during the pause.
+                try await Task.sleep(for: Self.enableBankingPollPause)
+            }
+        }
+    }
+
+    /// The links a new authorization of `bankName` renews, as the returned
+    /// account for each budget account id. An account that was linked before
+    /// comes back under a new id, so it has to be recognised: by the
+    /// transactions it already imported, and, when `accountId` is being
+    /// reauthorized, by what is unambiguous about the rest. Connecting a bank
+    /// goes by the transactions alone: someone else's sign-in at the same bank
+    /// must never be taken for an account that is already linked.
+    func enableBankingRenewals(
+        of remotes: [BankSyncRemoteAccount],
+        bankName: String,
+        reauthorizing accountId: String?
+    ) async -> [String: BankSyncRemoteAccount] {
+        let linked = bankSyncAccounts
+        let open = EnableBankingLinks.unsettled(of: remotes, bankName: bankName, linked: linked)
+        var proven: [String: BankSyncRemoteAccount] = [:]
+        // One account on each side of a reauthorization leaves nothing to
+        // compare, and skipping it keeps the usual case quick.
+        let isPlain = accountId != nil && open.links.count == 1 && open.remotes.count == 1
+        if !open.links.isEmpty, !isPlain {
+            proven = await enableBankingMatches(for: open.links, among: open.remotes)
+        }
+        guard let accountId else { return proven }
+        return EnableBankingLinks.renewals(
+            of: remotes, reauthorizing: accountId, bankName: bankName, linked: linked, proven: proven
+        )
+    }
+
+    /// Which budget account each returned bank account already feeds, judged
+    /// by the transactions themselves. A new authorization gives every
+    /// account a new id, so nothing about a link says which returned account
+    /// it was made to. The bank keeps its transaction ids, though, so the
+    /// account a budget account imported from is the one that returns its
+    /// transactions again. Budget account id to returned account, and only
+    /// where one account clearly wins.
+    func enableBankingMatches(
+        for links: [BankSyncAccount],
+        among remotes: [BankSyncRemoteAccount]
+    ) async -> [String: BankSyncRemoteAccount] {
+        guard let database, !remotes.isEmpty else { return [:] }
+        var imported: [String: Set<String>] = [:]
+        for link in links {
+            let ids = (try? database.existingFinancialIds(accountId: link.id)) ?? []
+            if !ids.isEmpty {
+                imported[link.id] = ids
+            }
+        }
+        // Nothing imported is nothing to recognise, so the bank isn't asked.
+        guard !imported.isEmpty else { return [:] }
+        // As far back as an ordinary sync reaches, which is where the
+        // transactions a link imported can be found again.
+        let startDay = DayDate.today().adding(days: -Self.bankSyncMaxLookbackDays).yyyymmdd
+        let downloads = await EnableBankingProvider(client: serverClient).download(remotes.map {
+            BankSyncTarget(externalId: $0.id, startDay: startDay, institutionName: $0.institutionName)
+        })
+        // An account whose download failed could be the one a link belongs to,
+        // and "shares the most" among the rest would hand it to another.
+        guard downloads.byAccount.values.allSatisfy(\.accountDataReceived) else { return [:] }
+        let returned = downloads.byAccount.mapValues { Set($0.candidates.map(\.importedId)) }
+        return Self.accountMatches(imported: imported, returned: returned)
+            .compactMapValues { remoteId in remotes.first { $0.id == remoteId } }
+    }
+
+    /// Pairs each budget account with the returned account that shares the
+    /// most transaction ids with it. A transfer between two of a bank's
+    /// accounts carries one id on both sides, so sharing an id is not enough:
+    /// an account has to share more than any other does, and no two budget
+    /// accounts may end up with the same one.
+    nonisolated static func accountMatches(
+        imported: [String: Set<String>],
+        returned: [String: Set<String>]
+    ) -> [String: String] {
+        var winners: [String: String] = [:]
+        for (accountId, ids) in imported {
+            let shared = returned.mapValues { $0.intersection(ids).count }.filter { $0.value > 0 }
+            guard let most = shared.values.max(), shared.values.count(where: { $0 == most }) == 1 else { continue }
+            winners[accountId] = shared.first { $0.value == most }?.key
+        }
+        let claims = Dictionary(grouping: winners, by: \.value)
+        return winners.filter { claims[$0.value]?.count == 1 }
     }
 
     func loadBankSyncAccounts() async {
@@ -5886,9 +6117,9 @@ final class BudgetStore: ObservableObject {
     /// Import new Wallet transactions without a button press. Runs where a
     /// refresh already happens — foregrounding, pull-to-refresh, background —
     /// and only for FinanceKit accounts: their reads are local and free, while
-    /// SimpleFIN downloads stay behind an explicit sync. Quiet on purpose: no
-    /// summary alert for a sync nobody asked for, and a device that can't
-    /// serve the feed skips; a manual sync still reports problems.
+    /// bank downloads wait for an explicit sync or `autoSyncBanksIfDue`. Quiet
+    /// on purpose: no summary alert for a sync nobody asked for, and a device
+    /// that can't serve the feed skips; a manual sync still reports problems.
     @discardableResult
     func autoSyncAppleWalletAccounts() async -> [Transaction] {
         let walletIds = bankSyncAccounts
@@ -5901,6 +6132,151 @@ final class BudgetStore: ObservableObject {
 
         return result.importedTransactions
     }
+
+    // MARK: - Automatic bank sync
+
+    /// Upstream's synced `bank-sync-interval` preference: whole minutes
+    /// between automatic bank syncs, shared with the web app. Unset or 0 is
+    /// off.
+    nonisolated static let bankSyncIntervalPreference = "bank-sync-interval"
+
+    /// Upstream's `MIN_CUSTOM_INTERVAL_MINUTES`: banks rate-limit refreshes,
+    /// and syncing more often mostly burns that allowance.
+    nonisolated static let minimumBankSyncIntervalMinutes = 15
+
+    /// Any client can write the preference, so a value past `Int32` (over
+    /// 4,000 years) reads as off rather than overflowing the arithmetic on it.
+    func bankSyncIntervalMinutes() async -> Int {
+        let stored = try? await database?.fetchPreference(id: Self.bankSyncIntervalPreference)
+        return max(Int(Int32(stored ?? "") ?? 0), 0)
+    }
+
+    private var bankSyncIntervalWrite: Task<Void, any Error>?
+
+    /// Every write is synced to all devices, so one held for `delay` is
+    /// replaced by a newer call: holding the custom interval's stepper writes
+    /// one change, not one per step. Writes land in the order they were
+    /// asked for, and a replaced one returns without error.
+    func setBankSyncIntervalMinutes(_ minutes: Int, after delay: Duration = .zero) async throws {
+        guard syncClient != nil else { throw BudgetStoreError.syncNotConfigured }
+        let budgetId = currentBudgetId
+        let previous = bankSyncIntervalWrite
+        previous?.cancel()
+        let write = Task {
+            // One already inside `setPreference` can't be stopped; waiting
+            // for it keeps its older value from landing last.
+            _ = await previous?.result
+            try await Task.sleep(for: delay)
+            try Task.checkCancellation()
+            // A budget opened in the meantime has its own interval.
+            guard currentBudgetId == budgetId, let syncClient else { return }
+            try await syncClient.setPreference(id: Self.bankSyncIntervalPreference, value: String(minutes))
+        }
+        bankSyncIntervalWrite = write
+        do {
+            try await write.value
+        } catch is CancellationError {}
+    }
+
+    /// Port of upstream's `isAutomaticSyncDue` (desktop-client
+    /// `hooks/useAutomaticBankSync.ts`). The oldest `last_sync` is the
+    /// reference, so one fresh account can't hold the rest back, and because
+    /// `last_sync` is synced, a sync from the web app or another device
+    /// counts. `lastAutomaticRun` is this device's last attempt, successful
+    /// or not: a failing bank is retried once per interval, not every refresh.
+    nonisolated static func isAutomaticBankSyncDue(
+        now: Date,
+        intervalMinutes: Int,
+        lastAutomaticRun: Date?,
+        accounts: [BankSyncAccount]
+    ) -> Bool {
+        // Another client can store a shorter interval, which upstream would
+        // follow. Here it counts as the floor, so it can't burn the bank's
+        // refresh allowance, while settings still show the shared value.
+        let interval = TimeInterval(intervalMinutes > 0 ? max(intervalMinutes, minimumBankSyncIntervalMinutes) : 0) * 60
+        guard interval > 0,
+              let oldestSync = accounts.filter(syncsAutomatically).map({ $0.lastSync ?? .distantPast }).min()
+        else { return false }
+        if let lastAutomaticRun, now.timeIntervalSince(lastAutomaticRun) < interval {
+            return false
+        }
+        return now.timeIntervalSince(oldestSync) >= interval
+    }
+
+    /// Wallet already imports on every refresh, and a provider Actuali can't
+    /// refresh would never move its `last_sync`, leaving the sync due on
+    /// every check.
+    private nonisolated static func syncsAutomatically(_ account: BankSyncAccount) -> Bool {
+        !account.closed && (account.source == .simpleFin || account.source == .enableBanking)
+    }
+
+    /// Upstream's automatic bank sync, run after a budget sync with someone
+    /// using the app: opening it, pull-to-refresh, or Sync Now in settings,
+    /// as upstream runs only while Actual is open. Never from background
+    /// refresh: the server would still forward this device's address,
+    /// telling an Enable Banking bank the person is present when they
+    /// aren't, and iOS's short window can end mid-download.
+    /// Quiet, with no toast, alert or notification, as upstream posts none
+    /// for imports: an account whose download fails shows it on its sync
+    /// status, and imports are marked new like any bank sync's.
+    /// - Parameter budgetId: the budget that just synced.
+    func autoSyncBanksIfDue(in budgetId: String) async {
+        let intervalMinutes = await bankSyncIntervalMinutes()
+        // Device-local and per budget, like upstream's local pref.
+        let lastRunKey = "bankSyncLastAutomaticRun_\(budgetId)"
+        let now = Date()
+        // A bank sync already running would make this download a no-op, and
+        // the stamp below would then hold the next attempt off a whole interval.
+        // Another budget opened since the sync hasn't synced itself.
+        guard !isBankSyncing, currentBudgetId == budgetId, Self.isAutomaticBankSyncDue(
+            now: now,
+            intervalMinutes: intervalMinutes,
+            lastAutomaticRun: appleWalletLinkDefaults.object(forKey: lastRunKey) as? Date,
+            accounts: bankSyncAccounts
+        ) else { return }
+        // Recorded before the download, with no suspension since the check,
+        // so a refresh racing this one finds the sync no longer due.
+        appleWalletLinkDefaults.set(now, forKey: lastRunKey)
+        let accountIds = bankSyncAccounts.filter(Self.syncsAutomatically).map(\.id)
+        _ = try? await syncBankAccounts(accountIds: accountIds)
+    }
+
+    /// The download the last refresh started, for tests to wait on.
+    private(set) var automaticBankSync: Task<Void, Never>?
+
+    /// Started, not awaited, like upstream's: a bank download can take a
+    /// minute, and the refresh it rides on is for the budget. Syncing
+    /// accounts show their own progress.
+    /// - Parameter budgetSynced: whether this budget's sync just before
+    ///   succeeded. Upstream downloads only after one, so imports reconcile
+    ///   against what other devices already imported. Offline doesn't count
+    ///   as an attempt, so the sync runs at the first refresh once the
+    ///   server is back.
+    private func startAutomaticBankSyncIfDue(budgetSynced: Bool) {
+        guard budgetSynced, !isAppInBackground, let budgetId = currentBudgetId else { return }
+        // The budget that synced, since another can open before this starts.
+        automaticBankSync = Task {
+            await autoSyncBanksIfDue(in: budgetId)
+        }
+    }
+
+    /// iOS also launches the app for background refresh and Shortcuts, and
+    /// those launches end in the launch refresh too. `.inactive` still
+    /// counts as in use: a system alert over the app on a cold launch would
+    /// otherwise skip the only refresh that launch gets.
+    private var isAppInBackground: Bool {
+        #if DEBUG
+        if let applicationStateForTesting {
+            return applicationStateForTesting == .background
+        }
+        #endif
+        return UIApplication.shared.applicationState == .background
+    }
+
+    #if DEBUG
+    /// Test-only: the app state the automatic bank sync checks.
+    var applicationStateForTesting: UIApplication.State?
+    #endif
 
     /// Whether this device last turned FinanceKit background delivery on.
     static let walletBackgroundDeliveryKey = "walletBackgroundDeliveryEnabled"
@@ -6009,6 +6385,22 @@ final class BudgetStore: ObservableObject {
             throw error
         }
         await refreshDataOnly()
+    }
+
+    /// `syncBankAccounts`, once no other sync is running. Starting on top of
+    /// one returns an empty result, and dropping the request would leave an
+    /// account linked meanwhile without its history until someone finds Sync
+    /// Now.
+    func syncBankAccountsWhenIdle(accountIds: [String]) async throws -> BankSyncResult {
+        // Checked again after every wait: several callers can be waiting on
+        // one sync, and only the first to resume finds the store idle.
+        while isBankSyncing {
+            try Task.checkCancellation()
+            for await syncing in $bankSyncingAccountIds.values where syncing.isEmpty {
+                break
+            }
+        }
+        return try await syncBankAccounts(accountIds: accountIds)
     }
 
     /// Download and import transactions for the linked accounts.
@@ -6343,6 +6735,21 @@ final class BudgetStore: ObservableObject {
         // start day — one request covers every account, so it reaches back as
         // far as the hungriest of them.
         var candidates = download.candidates
+        // The web UI's "Investment Account" checkbox writes this synced
+        // preference: the balance syncs, the bank's transactions don't.
+        // Upstream reads it in `processBankSyncDownload` and passes
+        // `reconcileTransactions` an empty list, so an account that already
+        // has history comes out untouched. Upstream's initial sync ignores the
+        // preference; here a first import lands only its opening balance, as
+        // the setting asks (GH #734).
+        let importTransactions = try await (database.fetchPreference(
+            id: "sync-import-transactions-\(target.id)"
+        ) ?? "true") == "true"
+        if !importTransactions {
+            candidates = []
+            // Nothing can import these now, so approving them would do nothing.
+            stagedBankTransactions.removeAll { $0.accountId == target.id }
+        }
         // Upstream `normalizeBankSyncTransactions` reads this synced
         // per-account preference (default true) and drops anything the bank
         // hasn't booked; it imports on the sync after it posts.
@@ -6358,7 +6765,12 @@ final class BudgetStore: ObservableObject {
         guard !candidates.isEmpty || !download.rejectedIds.isEmpty || existingOldestDay == nil else {
             return (0, 0, [], 0, 0, [])
         }
-        let earliest = candidates.map(\.date).min() ?? startingDay
+        // With imports off the opening holds today's reported balance, so it
+        // is dated today, as upstream dates an opening with nothing to import
+        // (`currentDay()`). `startingDay` can be the budget's first day, and an
+        // opening dated there books the balance as income in a past month.
+        let earliest = candidates.map(\.date).min()
+            ?? (importTransactions ? startingDay : DayDate.today().yyyymmdd)
         let latest = candidates.map(\.date).max() ?? startingDay
 
         // Resolve payees by name without creating any: the payee pass compares
@@ -6491,7 +6903,7 @@ final class BudgetStore: ObservableObject {
             if openingAmount != 0 {
                 let payee = try await database.fetchPayees().first {
                     $0.name.caseInsensitiveCompare("Starting Balance") == .orderedSame
-                } ?? Payee(id: UUID().uuidString, name: "Starting Balance", transferAccountId: nil)
+                } ?? Payee(id: UUID().uuidString.lowercased(), name: "Starting Balance", transferAccountId: nil)
                 let category = target.offBudget ? nil : startingBalanceCategory()
                 let transaction = Transaction(
                     id: UUID().uuidString,
@@ -7525,12 +7937,13 @@ final class BudgetStore: ObservableObject {
 
     /// Transactions within a credit card billing statement date range [startDate, endDate].
     func fetchStatementTransactions(accountId: String, startDate: Int, endDate: Int) async -> [Transaction] {
-        guard let database else { return [] }
+        guard let database,
+              let start = DayDate(yyyymmdd: startDate),
+              let end = DayDate(yyyymmdd: endDate) else { return [] }
         return await (try? database.fetchTransactions(
             accountId: accountId,
-            startDate: startDate,
-            endDate: endDate,
-            limit: .max
+            limit: .max,
+            creditCardCycle: (start: start, end: end)
         )) ?? []
     }
 
@@ -8809,15 +9222,23 @@ final class BudgetStore: ObservableObject {
                 logger.notice("syncClient is nil, cannot sync!")
             }
             let success = await client?.syncNow() ?? false
+            // Read here as well as at the end: a refresh iOS froze in the
+            // background can resume hours later in the foreground, with this
+            // budget sync long out of date.
+            let syncedInUse = success && !isAppInBackground
             if success, currentBudgetId == syncBudgetId, syncClient === client {
                 clearShortcutInitialSyncAfterSuccessfulSync(for: syncBudgetId)
             }
             syncStatus.lastSyncTime = Date()
             logger.debug("sync() completed, refreshing data...")
             await refreshDataOnly()
-            // Pull-to-refresh doubles as the Wallet feed's refresh.
+            // Pull-to-refresh doubles as the Wallet feed's refresh, and starts
+            // the automatic bank sync once it is due.
             let walletTransactions = await autoSyncAppleWalletAccounts()
             await notifyAboutSyncedTransactions(additional: walletTransactions)
+            startAutomaticBankSyncIfDue(
+                budgetSynced: syncedInUse && currentBudgetId == syncBudgetId && syncClient === client
+            )
         }
         await work.value
     }
@@ -8864,6 +9285,9 @@ final class BudgetStore: ObservableObject {
         let syncBudgetId = currentBudgetId
         logger.info("syncOnForeground() - app became active, syncing...")
         let success = await client.automaticSync()
+        // As in `sync()`: a launch for background refresh can be frozen
+        // mid-refresh and resume once someone opens the app.
+        let syncedInUse = success && !isAppInBackground
         syncStatus.lastSyncTime = Date()
         // Post due schedules between the sync and the data refresh so any
         // posted transactions appear in the same refresh. Only after a
@@ -8880,6 +9304,9 @@ final class BudgetStore: ObservableObject {
         // over, so the feeds import here without anyone pressing sync.
         let walletTransactions = await autoSyncAppleWalletAccounts()
         await notifyAboutSyncedTransactions(additional: walletTransactions)
+        startAutomaticBankSyncIfDue(
+            budgetSynced: syncedInUse && currentBudgetId == syncBudgetId && syncClient === client
+        )
     }
 
     /// Headless sync for background refresh. On a cold background launch the
@@ -8900,6 +9327,9 @@ final class BudgetStore: ObservableObject {
         // reaches the budget — and can notify — without the app being opened.
         let walletTransactions = await autoSyncAppleWalletAccounts()
         await notifyAboutSyncedTransactions(additional: walletTransactions)
+        // Drain the didSet badge writes before BackgroundRefresh calls
+        // setTaskCompleted and iOS suspends us.
+        await badgeWrite?.value
         return true
     }
 
@@ -9026,14 +9456,19 @@ final class BudgetStore: ObservableObject {
         }
         let count = await poster.runIfNeeded(budgetId: budgetId)
         guard count > 0 else { return 0 }
-        schedulePostNotice = Self.schedulePostNoticeText(count: count)
+        showNotice(Self.schedulePostNoticeText(count: count))
+        return count
+    }
+
+    /// Shows `text` as the toast at the top of the screen for a few seconds.
+    func showNotice(_ text: String) {
+        schedulePostNotice = text
         scheduleNoticeDismissTask?.cancel()
         scheduleNoticeDismissTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(4))
             guard !Task.isCancelled else { return }
             self?.schedulePostNotice = nil
         }
-        return count
     }
 
     // MARK: - Scheduled Transactions
@@ -9073,6 +9508,7 @@ final class BudgetStore: ObservableObject {
             statuses: scheduleStatuses,
             accountId: accountId,
             activeAccountIds: Set(accounts.filter { !$0.closed }.map(\.id)),
+            transferPayeeIds: Set(accountId.map { id in payees.filter { $0.transferAccountId == id }.map(\.id) } ?? []),
             startingBalance: accountId.flatMap { id in accounts.first { $0.id == id }?.balance },
             upcomingLength: upcomingScheduledTransactionLength
         )
@@ -9136,7 +9572,7 @@ final class BudgetStore: ObservableObject {
             return [:]
         }
         do {
-            return try await database.fetchCreditCardStatementDues(for: requests)
+            return try await database.fetchCreditCardStatementDues(for: requests, today: today)
         } catch {
             logger.error("Failed to load credit card statement dues: \(error, privacy: .public)")
             return [:]
@@ -9486,7 +9922,14 @@ final class BudgetStore: ObservableObject {
 
     /// Mirror of the web's `flags.goalTemplatesEnabled` synced preference.
     /// Gates all goal UI, exactly as the web's feature flag does.
-    @Published private(set) var goalTemplatesEnabled = false
+    @Published private(set) var goalTemplatesEnabled = false {
+        didSet {
+            // With goals on, the Available tone the widgets show follows
+            // each category's goal.
+            guard oldValue != goalTemplatesEnabled else { return }
+            publishWidgetSnapshot()
+        }
+    }
 
     enum GoalTemplateAction {
         case check
@@ -10288,6 +10731,34 @@ final class BudgetStore: ObservableObject {
         formatter.dateFormat = "yyyy-MM-dd"
         return formatter
     }()
+
+    /// This month's and last month's net spending per category, each from
+    /// its 1st through today's day number: on Nov 25 that's Nov 1–25 against
+    /// Oct 1–25, and Mar 31 clamps last month to Feb 28. Same rules as
+    /// BudgetMonth.totalSpent (split-aware, on-budget accounts, refunds net
+    /// out) over `categoryIds`, so month-to-date compares like for like and a
+    /// transaction dated later this month stays out of both sides.
+    nonisolated static func monthToDateSpending(
+        in database: BudgetDatabase,
+        categoryIds: [String],
+        now: Date
+    ) async throws -> MonthToDateSpending {
+        let calendar = Calendar.current
+        let visible = Set(categoryIds)
+        func spent(through date: Date) async throws -> [String: Int] {
+            let parts = calendar.dateComponents([.year, .month, .day], from: date)
+            guard let year = parts.year, let month = parts.month, let day = parts.day else { return [:] }
+            // The grouped read covers every category; keep the visible ones.
+            return try await database.spentByCategory(
+                month: String(format: "%04d-%02d", year, month), through: year * 10000 + month * 100 + day
+            ).filter { visible.contains($0.key) }
+        }
+        let thisMonth = try await spent(through: now)
+        guard let sameDayLastMonth = calendar.date(byAdding: .month, value: -1, to: now) else {
+            return MonthToDateSpending(thisMonth: thisMonth, lastMonth: [:])
+        }
+        return try await MonthToDateSpending(thisMonth: thisMonth, lastMonth: spent(through: sameDayLastMonth))
+    }
 
     private func currentMonthString() -> String {
         Self.yearMonthFormatter.string(from: Date())

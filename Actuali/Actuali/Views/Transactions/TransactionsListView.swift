@@ -238,6 +238,7 @@ struct TransactionsListView: View {
             }
         }
         .readableWidth()
+        .quickAddButton(isVisible: !isSelecting)
         .navigationTitle(scope?.title ?? String(localized: "All Accounts"))
         .onDemandSearch(
             text: $searchText,
@@ -514,6 +515,10 @@ struct TransactionRow: View {
             ?? String(localized: TransactionsListLocalization.uncategorized, locale: locale)
     }
 
+    nonisolated static func metadataAccessibilityLabel(category: String, notes: String) -> String {
+        "\(category), \(notes)"
+    }
+
     private var categoryLabel: String {
         Self.categoryLabel(
             categoryName: transaction.categoryName,
@@ -527,33 +532,67 @@ struct TransactionRow: View {
         )
     }
 
-    /// The note, wrapping over as many lines as it needs, with each `#tag`
-    /// drawn as a colored chip in place so the tags read as part of the note.
-    private func noteLine(_ notes: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            ForEach(Array(notes.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).enumerated()), id: \.offset) { _, line in
-                if line.allSatisfy(\.isWhitespace) {
-                    Text(verbatim: " ").font(.caption)
-                } else {
+    private var categoryCaption: some View {
+        HStack(spacing: 4) {
+            if transaction.isParent {
+                Image(systemName: "arrow.triangle.branch")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Text(categoryLabel)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    /// Share the category line before wrapping, without flattening intentional
+    /// note newlines or separating a tag from the note it belongs to.
+    @ViewBuilder
+    private func metadataLine(_ notes: String?) -> some View {
+        if let notes, !notes.allSatisfy(\.isWhitespace) {
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(
+                    Array(notes.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).enumerated()),
+                    id: \.offset
+                ) { index, line in
                     FlowLayout(spacing: 4, lineSpacing: 2) {
-                        ForEach(Array(TagFilter.noteSegments(String(line)).enumerated()), id: \.offset) { _, segment in
-                            switch segment {
-                            case .text(let text):
-                                ForEach(Array(text.split(separator: " ").enumerated()), id: \.offset) { _, word in
-                                    Text(word)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                        if index == 0 {
+                            categoryCaption
+                            if !line.allSatisfy(\.isWhitespace) {
+                                FlowLayout.InlineSeparator()
+                            }
+                        }
+                        if line.allSatisfy(\.isWhitespace) {
+                            if index != 0 {
+                                Text(verbatim: " ").font(.caption)
+                            }
+                        } else {
+                            ForEach(
+                                Array(TagFilter.noteSegments(String(line)).enumerated()),
+                                id: \.offset
+                            ) { _, segment in
+                                switch segment {
+                                case .text(let text):
+                                    ForEach(Array(text.split(whereSeparator: \.isWhitespace).enumerated()), id: \.offset) { _, word in
+                                        Text(word)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                case .tag(let rawTag):
+                                    tagChip(rawTag)
                                 }
-                            case .tag(let rawTag):
-                                tagChip(rawTag)
                             }
                         }
                     }
                 }
             }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Self.metadataAccessibilityLabel(category: categoryLabel, notes: notes))
+        } else {
+            categoryCaption
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(categoryLabel)
         }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(notes)
     }
 
     private func tagChip(_ rawTag: String) -> some View {
@@ -570,7 +609,35 @@ struct TransactionRow: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            if let onToggleCleared, !isSelectionMode {
+            if isSelectionMode {
+                // In the status dot's slot, not a column of its own: an extra
+                // column took width from the payee and notes, so every row
+                // re-wrapped on entering and leaving selection.
+                Image(systemName: isSelected ? "checkmark.square.fill" : "square")
+                    .font(.system(size: 20))
+                    .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                    .frame(width: 28, height: 28)
+                    .accessibilityIdentifier("transaction.select.\(transaction.id)")
+                    .accessibilityLabel(TransactionsListLocalization.selectionLabel(
+                        isSelected: isSelected,
+                        locale: locale
+                    ))
+                    // A cleared or reconciled status rides the box's corner,
+                    // the way a count rides an app icon: Mark Cleared skips
+                    // reconciled rows, and the lock is the only sign of which
+                    // those are. Uncleared says nothing, so it shows nothing.
+                    .overlay(alignment: .topTrailing) {
+                        if transaction.cleared || transaction.reconciled {
+                            ClearedIndicator(cleared: transaction.cleared, reconciled: transaction.reconciled)
+                                .padding(2)
+                                .background(.background, in: Circle())
+                                .scaleEffect(0.75)
+                                // Out past the box's corner, clear of its
+                                // check, within the gap before the payee.
+                                .offset(x: 8, y: -7)
+                        }
+                    }
+            } else if let onToggleCleared {
                 Button {
                     if transaction.reconciled {
                         confirmingUnlock = true
@@ -595,64 +662,44 @@ struct TransactionRow: View {
                     Button("Unlock") { onToggleCleared() }
                 }
             } else {
-                // Selection mode needs no button: the row itself toggles
-                // selection and the bulk bar acts on cleared status. Same
-                // footprint as the tappable variant so mixed lists (split
-                // children under parents) keep their columns aligned.
+                // Same footprint as the tappable variant so mixed lists
+                // (split children under parents) keep their columns aligned.
                 ClearedIndicator(cleared: transaction.cleared, reconciled: transaction.reconciled)
                     .frame(width: 28, height: 28)
             }
-            VStack(alignment: .leading, spacing: 2) {
-                Text(Self.payeeLabel(payeeName: transaction.payeeName, locale: locale))
-                    .font(.body)
-                HStack(spacing: 4) {
-                    if transaction.isParent {
-                        Image(systemName: "arrow.triangle.branch")
-                            .font(.caption2)
+            // Payee and amount share a line however tall either column gets:
+            // centered, a wrapped account name pushed the payee down the row.
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(Self.payeeLabel(payeeName: transaction.payeeName, locale: locale))
+                        .font(.body)
+                    metadataLine(transaction.notes)
+                }
+                // Take all the width the amount column leaves. A trailing Spacer
+                // would claim half of it, wrapping notes well before the amount.
+                .frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text(budgetStore.displayBalance(transaction.amount))
+                        .foregroundColor(transaction.isOutflow ? .primary : .green)
+                    if showAccount {
+                        Text(accountName)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.trailing)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: 120, alignment: .trailing)
+                    }
+                    if let runningBalance = transaction.runningBalance {
+                        Text(budgetStore.displayBalance(runningBalance))
+                            .foregroundStyle(balanceColor(for: runningBalance))
+                            .font(.caption)
+                    }
+                    if showDate {
+                        Text(transaction.dateFormatted)
+                            .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    Text(categoryLabel)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 }
-                if let notes = transaction.notes, !notes.isEmpty {
-                    noteLine(notes)
-                }
-            }
-            // Take all the width the amount column leaves. A trailing Spacer
-            // would claim half of it, wrapping notes well before the amount.
-            .frame(maxWidth: .infinity, alignment: .leading)
-            VStack(alignment: .trailing, spacing: 2) {
-                Text(budgetStore.displayBalance(transaction.amount))
-                    .foregroundColor(transaction.isOutflow ? .primary : .green)
-                if showAccount {
-                    Text(accountName)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: 120, alignment: .trailing)
-                }
-                if let runningBalance = transaction.runningBalance {
-                    Text(budgetStore.displayBalance(runningBalance))
-                        .foregroundStyle(balanceColor(for: runningBalance))
-                        .font(.caption)
-                }
-                if showDate {
-                    Text(transaction.dateFormatted)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            if isSelectionMode {
-                Image(systemName: isSelected ? "checkmark.square.fill" : "square")
-                    .font(.system(size: 20))
-                    .foregroundStyle(isSelected ? Color.accentColor : .secondary)
-                    .frame(width: 28, height: 28)
-                    .accessibilityIdentifier("transaction.select.\(transaction.id)")
-                    .accessibilityLabel(TransactionsListLocalization.selectionLabel(
-                        isSelected: isSelected,
-                        locale: locale
-                    ))
             }
         }
         .padding(.vertical, 2)

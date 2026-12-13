@@ -82,10 +82,11 @@ private struct MonthSummaryInputs: Equatable {
 struct AccountsListView: View {
     @EnvironmentObject var budgetStore: BudgetStore
     @StateObject private var notificationRouter = NotificationRouter.shared
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.isWideLayout) private var isWideLayout
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.sideMargin) private var sideMargin
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.windowHorizontalInsets) private var windowInsets
     @State private var path: [AccountsRoute] = []
     @State private var showingAddAccount = false
     @State private var showingAccountGroups = false
@@ -121,12 +122,11 @@ struct AccountsListView: View {
     @AppStorage("accountsOffBudgetExpanded") private var isOffBudgetExpanded = true
     @AppStorage("accountsClosedExpanded") private var isClosedExpanded = true
 
-    /// Two real columns, or tap-and-push? Width, not just size class: in a
-    /// window too narrow for a second column the split view hides the sidebar
-    /// behind a drawer that opens over the content and under the floating tab
-    /// bar, which is worse than the phone's push navigation.
+    /// Two real columns, or tap-and-push? `WideLayout` decides: a window too
+    /// narrow for a second column would only get the sidebar as a drawer over
+    /// the content, which is worse than the phone's push navigation.
     private var usesSplitLayout: Bool {
-        horizontalSizeClass == .regular && isWideLayout
+        isWideLayout
     }
 
     var totalBalance: Int {
@@ -298,6 +298,30 @@ struct AccountsListView: View {
         }
     }
 
+    /// The margin the rows' card has to supply itself, per edge — see
+    /// `SideMargin.cardMargins`.
+    private var cardMargins: EdgeInsets {
+        SideMargin.cardMargins(sizeClass: sizeClass, safeArea: windowInsets, margin: sideMargin)
+    }
+
+    private var accountRowInsets: EdgeInsets? {
+        Self.rowInsets(sizeClass: sizeClass, cardMargins: cardMargins)
+    }
+
+    /// The horizontal padding account rows keep inside their card. `nil` (the
+    /// stock insets) on a plain phone, so its rows don't move. Elsewhere set
+    /// explicitly: the list's automatic insets follow the window rather than the
+    /// capped column — on a wide window they shrink to nothing, leaving the
+    /// chevron on the card edge — and beside a side bar the content has to follow
+    /// its card in. Only `leading`/`trailing` are read.
+    nonisolated static func rowInsets(
+        sizeClass: UserInterfaceSizeClass?,
+        cardMargins: EdgeInsets
+    ) -> EdgeInsets? {
+        guard sizeClass == .regular || cardMargins != EdgeInsets() else { return nil }
+        return EdgeInsets(top: 0, leading: 16 + cardMargins.leading, bottom: 0, trailing: 16 + cardMargins.trailing)
+    }
+
     @ViewBuilder
     private func accountListRow(_ row: AccountListRow, among buckets: [AccountListBucket], linked: Bool) -> some View {
         switch row {
@@ -314,6 +338,7 @@ struct AccountsListView: View {
                     unreviewedCount: bucket.accounts.reduce(0) {
                         $0 + budgetStore.unreviewedCount(forAccountId: $1.id)
                     },
+                    cardMargins: cardMargins,
                     action: { toggleAccountGroup(group.id) }
                 )
                 .moveDisabled(!isReordering || !budgetStore.canReorderAccountGroups)
@@ -321,17 +346,25 @@ struct AccountsListView: View {
         case .account(let account, let offset, let bucket):
             if bucket.group != nil {
                 accountCell(account, linked: linked)
+                    .horizontalRowInsets(accountRowInsets)
                     .listRowSeparator(offset == bucket.accounts.count - 1 ? .hidden : .visible)
-                    .listRowBackground(groupedAccountRowBackground(at: offset, in: bucket, among: buckets))
+                    .listRowBackground(
+                        groupedAccountRowBackground(at: offset, in: bucket, among: buckets)
+                            .padding(cardMargins)
+                    )
                     .moveDisabled(!isReordering)
             } else {
                 accountCell(account, linked: linked)
-                    .listRowBackground(AccountGroupRowBackground(
-                        position: AccountGroupRowLayout.position(
-                            roundsTop: offset == 0,
-                            roundsBottom: offset == bucket.accounts.count - 1
+                    .horizontalRowInsets(accountRowInsets)
+                    .listRowBackground(
+                        AccountGroupRowBackground(
+                            position: AccountGroupRowLayout.position(
+                                roundsTop: offset == 0,
+                                roundsBottom: offset == bucket.accounts.count - 1
+                            )
                         )
-                    ))
+                        .padding(cardMargins)
+                    )
                     .moveDisabled(!isReordering)
             }
         }
@@ -589,14 +622,6 @@ struct AccountsListView: View {
                             }
                         }
                     }
-                    // Keep native search attached to the List itself so iOS can focus its search field.
-                    .onDemandSearch(
-                        text: $accountSearchText,
-                        isPresented: $isAccountSearchActive,
-                        isFocused: $isAccountSearchFocused,
-                        prompt: "Search Accounts",
-                        accessibilityPrefix: "accounts"
-                    )
                     .environment(\.editMode, .constant(isReordering ? .active : .inactive))
                     .pinnedSectionHeaders()
                     .safeAreaInset(edge: .top, spacing: 0) {
@@ -604,6 +629,17 @@ struct AccountsListView: View {
                             NavigationLink(value: AccountsRoute.allAccounts) { allAccountsCard }
                         }
                     }
+                    // Stays on the List chain (not the chrome around it) so iOS
+                    // can focus the native field, and after the summary inset so
+                    // the fallback field opens above "All Accounts", at the top
+                    // like every other screen's search.
+                    .onDemandSearch(
+                        text: $accountSearchText,
+                        isPresented: $isAccountSearchActive,
+                        isFocused: $isAccountSearchFocused,
+                        prompt: "Search accounts",
+                        accessibilityPrefix: "accounts"
+                    )
                     // Capped like the transactions this pushes to, so a
                     // narrow-iPad account list doesn't stretch a row's balance
                     // an inch away from its name. Only here: the split
@@ -693,13 +729,6 @@ struct AccountsListView: View {
                             }
                         }
                     }
-                    .onDemandSearch(
-                        text: $accountSearchText,
-                        isPresented: $isAccountSearchActive,
-                        isFocused: $isAccountSearchFocused,
-                        prompt: "Search Accounts",
-                        accessibilityPrefix: "accounts"
-                    )
                     .environment(\.editMode, .constant(isReordering ? .active : .inactive))
                     .pinnedSectionHeaders()
                     .safeAreaInset(edge: .top, spacing: 0) {
@@ -707,6 +736,13 @@ struct AccountsListView: View {
                             Button { selection = .allAccounts } label: { allAccountsCard }
                         }
                     }
+                    .onDemandSearch(
+                        text: $accountSearchText,
+                        isPresented: $isAccountSearchActive,
+                        isFocused: $isAccountSearchFocused,
+                        prompt: "Search accounts",
+                        accessibilityPrefix: "accounts"
+                    )
                 }
             }
         } detail: {
@@ -831,6 +867,14 @@ struct AccountsListView: View {
                 TopBoxLayout.verticalContentMargin,
                 for: .scrollContent
             )
+            // Before the sheets below, not after them: a sheet takes on the
+            // refresh action of the view it is attached to, and then a swipe
+            // down refreshes instead of closing the sheet.
+            .refreshable {
+                await budgetStore.sync()
+            }
+            // The split layout's detail column carries its own.
+            .quickAddButton(isVisible: !usesSplitLayout)
             .overlay {
                 if hasNoSearchResults {
                     ContentUnavailableView.search(text: accountSearchText)
@@ -1044,7 +1088,6 @@ struct AccountsListView: View {
             .onAppear {
                 consumePendingAllAccountsNavigation()
                 consumePendingAccountNavigation()
-                consumePendingSavedTransactionNavigation()
             }
             .onChange(of: notificationRouter.pendingAllAccountsNavigation) { _, pending in
                 if pending {
@@ -1054,11 +1097,6 @@ struct AccountsListView: View {
             .onChange(of: notificationRouter.pendingAccountNavigation) { _, accountId in
                 if accountId != nil {
                     consumePendingAccountNavigation()
-                }
-            }
-            .onChange(of: notificationRouter.pendingSavedTransactionAccount) { _, accountId in
-                if accountId != nil {
-                    consumePendingSavedTransactionNavigation()
                 }
             }
             // Keyed to dataVersion so the summary's month totals follow every
@@ -1076,9 +1114,6 @@ struct AccountsListView: View {
             .onChange(of: scenePhase) { _, phase in
                 guard phase == .active else { return }
                 Task { await loadMonthSummary() }
-            }
-            .refreshable {
-                await budgetStore.sync()
             }
             .overlay {
                 if budgetStore.isLoading {
@@ -1139,18 +1174,6 @@ struct AccountsListView: View {
         guard let accountId = notificationRouter.pendingAccountNavigation else { return }
         notificationRouter.pendingAccountNavigation = nil
         showAccount(accountId)
-    }
-
-    /// A save in the tab-hosted add flow lands here, the same way, except
-    /// that All Accounts stays showing: it already lists the saved
-    /// transaction (GH #722).
-    private func consumePendingSavedTransactionNavigation() {
-        guard let accountId = notificationRouter.pendingSavedTransactionAccount else { return }
-        notificationRouter.pendingSavedTransactionAccount = nil
-        let showsAllAccounts = usesSplitLayout ? selection == .allAccounts : path.last == .allAccounts
-        if !showsAllAccounts {
-            showAccount(accountId)
-        }
     }
 
     private func showAccount(_ accountId: String) {
@@ -1447,6 +1470,8 @@ private struct AccountGroupListHeader: View {
     /// New transactions across the group's accounts, shown while it is
     /// collapsed and their own rows can't say so.
     let unreviewedCount: Int
+    /// The margin the header's card supplies itself, matching the rows under it.
+    var cardMargins = EdgeInsets()
     let action: () -> Void
 
     var body: some View {
@@ -1476,8 +1501,13 @@ private struct AccountGroupListHeader: View {
             }
         }
         .buttonStyle(.plain)
-        .listRowInsets(EdgeInsets(top: 0, leading: 28, bottom: 0, trailing: 16))
-        .listRowBackground(rowBackground)
+        .listRowInsets(EdgeInsets(
+            top: 0,
+            leading: 28 + cardMargins.leading,
+            bottom: 0,
+            trailing: 16 + cardMargins.trailing
+        ))
+        .listRowBackground(rowBackground.padding(cardMargins))
         .listRowSeparator(isBackgroundClear ? .hidden : .visible, edges: .top)
         .listRowSeparator(.hidden, edges: .bottom)
         .accessibilityAddTraits(.isHeader)
@@ -1558,6 +1588,8 @@ struct AccountTypeAvatar: View {
     var customSymbol: String?
     var customTintHex: String?
     var customImage: UIImage?
+    /// The circle's diameter; the symbol keeps its proportion to it.
+    var size: CGFloat = 36
 
     // ponytail: icon derived from account.type and active configs only.
     // Ceiling: no vehicle/personal split for loans. Upgrade path: store
@@ -1635,7 +1667,7 @@ struct AccountTypeAvatar: View {
                 Image(uiImage: customImage)
                     .resizable()
                     .scaledToFill()
-                    .frame(width: 36, height: 36)
+                    .frame(width: size, height: size)
                     .clipShape(Circle())
             } else {
                 Image(systemName: customSymbol ?? Self.icon(
@@ -1644,11 +1676,11 @@ struct AccountTypeAvatar: View {
                     hasLoan: hasLoan,
                     hasCreditCard: hasCreditCard
                 ))
-                .font(.system(size: 15, weight: .semibold))
+                .font(.system(size: size * 15 / 36, weight: .semibold))
                 .foregroundStyle(color)
             }
         }
-        .frame(width: 36, height: 36)
+        .frame(width: size, height: size)
     }
 }
 
@@ -1720,6 +1752,7 @@ struct AccountRow: View {
     @State private var isClosing = false
     @State private var iconPickerMode: AccountIconPickerSheet.Mode?
     @State private var loadedAccountIconImage: UIImage?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var showAccountTypeIcons: Bool {
         iconStore.iconsEnabled(for: budgetStore.currentBudgetId)
@@ -1764,7 +1797,15 @@ struct AccountRow: View {
         guard let due = CreditCardCycle.pendingStatementDue(in: closed, today: today) ?? closed.last,
               due.statementBalance > 0,
               today <= due.dueDate || due.remainingDue > 0 else { return nil }
-        return Double(due.statementBalance - due.remainingDue) / Double(due.statementBalance)
+        let settled = due.isPending ? due.statementBalance : (due.statementBalance - due.remainingDue)
+        return Double(settled) / Double(due.statementBalance)
+    }
+
+    /// What the balance fades between while syncing, never so far it can't
+    /// be read: steady when nothing is syncing or motion is reduced.
+    nonisolated static func syncingOpacities(isSyncing: Bool, reduceMotion: Bool) -> [Double] {
+        guard isSyncing else { return [1] }
+        return reduceMotion ? [0.5] : [0.45, 0.9]
     }
 
     /// One account is one instrument, so a bar that is neither loan nor
@@ -1916,37 +1957,56 @@ struct AccountRow: View {
                     customImage: loadedAccountIconImage
                 )
                 .accessibilityHidden(true)
+                // On the icon's corners, the way an app icon carries its
+                // count: beside the name they took its width, so the name
+                // re-wrapped whenever one came or went.
+                .overlay(alignment: .topTrailing) {
+                    if unreviewedCount > 0 {
+                        unreviewedBadge(unreviewedCount).offset(x: 6, y: -6)
+                    }
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    if let linked, linked.needsAttention {
+                        attentionBadge(linked).offset(x: 4, y: 4)
+                    }
+                }
             }
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
+                    // Two lines at most, and one weight whatever the state,
+                    // so the row keeps its height.
                     Text(account.name)
                         .font(.body)
-                        .fontWeight(unreviewedCount > 0 ? .semibold : .regular)
-                    if unreviewedCount > 0 {
-                        UnreviewedCountBadge(count: unreviewedCount)
-                            .accessibilityIdentifier("accountRow.unreviewed.\(account.id)")
-                    }
-                    // Only when there is something to say: a healthy link's
-                    // icon on every row is noise next to the name.
-                    if let linked, !isSyncing, linked.needsAttention {
-                        BankSyncBadge(linked: linked, isSyncing: false)
-                            .font(.caption)
-                            .accessibilityIdentifier("accountRow.bankSync.\(account.id)")
+                        .lineLimit(2)
+                    // With the icons off there is no corner to sit on.
+                    if !showAccountTypeIcons {
+                        if unreviewedCount > 0 {
+                            unreviewedBadge(unreviewedCount)
+                        }
+                        // Only when there is something to say: a healthy
+                        // link's icon on every row is noise next to the name.
+                        if let linked, linked.needsAttention {
+                            attentionBadge(linked)
+                        }
                     }
                     Spacer()
-                    // Beside the balance, the figure a bank sync is about to
-                    // change, and in the row's free space: next to the name
-                    // it pushed the name out of line with its neighbours.
-                    if let linked, isSyncing {
-                        BankSyncBadge(linked: linked, isSyncing: true)
-                            .accessibilityIdentifier("accountRow.bankSync.\(account.id)")
-                    }
+                    // The balance itself pulses while a bank sync is about to
+                    // change it, still readable: a spinner beside it took
+                    // width from the name, so a long name re-wrapped and the
+                    // row jumped taller for as long as the sync ran.
                     Text(balance)
                         .foregroundStyle(balanceColor(for: account.balance))
                         .animatedAmount(balance)
-                        // Still readable, but marked as about to change.
-                        .opacity(isSyncing ? 0.5 : 1)
+                        .phaseAnimator(
+                            Self.syncingOpacities(isSyncing: isSyncing, reduceMotion: reduceMotion)
+                        ) { text, opacity in
+                            text.opacity(opacity)
+                        } animation: { _ in
+                            AppAnimation.pulse
+                        }
+                        .accessibilityValue(isSyncing ? String(localized: "Syncing...") : "")
+                        .accessibilityIdentifier("accountRow.balance.\(account.id)")
                 }
                 if let p = progress {
                     ProgressView(value: p)
@@ -1973,6 +2033,17 @@ struct AccountRow: View {
             }
             .disabled(renameName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
+    }
+
+    private func unreviewedBadge(_ count: Int) -> some View {
+        UnreviewedCountBadge(count: count)
+            .accessibilityIdentifier("accountRow.unreviewed.\(account.id)")
+    }
+
+    private func attentionBadge(_ linked: BankSyncAccount) -> some View {
+        BankSyncBadge(linked: linked, isSyncing: false)
+            .font(.caption)
+            .accessibilityIdentifier("accountRow.bankSync.\(account.id)")
     }
 
     private var groupMenu: some View {
@@ -2205,6 +2276,21 @@ private struct CloseAccountSheet: View {
 }
 
 private extension View {
+    /// Sets only the horizontal row insets; `nil` keeps the stock ones. The
+    /// vertical insets stay stock, so a row keeps its height.
+    ///
+    /// shortcut: before iOS 26 there is no per-edge overload, so rows keep the
+    /// stock insets there — the wide-iPad chevron fix needs iOS 26, and the side
+    /// bar only exists from iOS 27.
+    @ViewBuilder
+    func horizontalRowInsets(_ insets: EdgeInsets?) -> some View {
+        if #available(iOS 26, *) {
+            listRowInsets(.leading, insets?.leading).listRowInsets(.trailing, insets?.trailing)
+        } else {
+            self
+        }
+    }
+
     /// Grouped List headers scroll away; the plain style pins them (as
     /// Budget's group headers are, GH #610). The grouped look is put back
     /// by hand: no default background, the grouped canvas colour behind.

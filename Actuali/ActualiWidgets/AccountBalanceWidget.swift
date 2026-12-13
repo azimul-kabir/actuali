@@ -13,7 +13,7 @@ struct AccountBalanceWidget: Widget {
         }
         .configurationDisplayName(String(localized: "Account Balances"))
         .description(String(localized: "Current balance for your chosen accounts."))
-        .supportedFamilies([.systemSmall, .systemMedium])
+        .supportedFamilies(WidgetFamily.systemFamilies())
     }
 }
 
@@ -51,7 +51,7 @@ struct AccountBalanceProvider: AppIntentTimelineProvider {
     }
 
     private func entry(for configuration: SelectAccountsIntent, in context: Context) -> AccountBalanceEntry {
-        let limit = context.family == .systemSmall ? 1 : 4
+        let limit = WidgetRowLimits.accountBalance.rows(for: context.family)
         guard let snapshot = WidgetSnapshotStore.standard()?.read() else {
             return AccountBalanceEntry(date: .now, balancesHidden: false, accounts: [], hasSnapshot: false)
         }
@@ -67,7 +67,6 @@ struct AccountBalanceProvider: AppIntentTimelineProvider {
 
 struct AccountBalanceWidgetView: View {
     @Environment(\.widgetFamily) private var family
-    @Environment(\.locale) private var locale
 
     let entry: AccountBalanceEntry
 
@@ -99,56 +98,70 @@ struct AccountBalanceWidgetView: View {
         }
     }
 
+    /// The widget's header like every size, then Top Spending Small's
+    /// pattern: the name, led by its account symbol, sits over its amount.
     private func smallLayout(_ account: WidgetAccountBalance) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Label {
-                Text(account.name)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            } icon: {
-                Image(systemName: iconName(for: account.type))
+            header
+            Spacer(minLength: 0)
+            HStack(spacing: 6) {
+                Image(systemName: Self.iconName(for: account.type))
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                Text(account.name)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
             }
-            Spacer(minLength: 0)
             Text(account.formattedBalance)
                 .font(.title2.weight(.semibold))
+                .monospacedDigit()
                 .lineLimit(1)
                 .minimumScaleFactor(0.5)
                 .foregroundStyle(balanceColor(for: account))
             Text(String(localized: "balance"))
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
+            Spacer(minLength: 0)
+            WidgetUpdatedFooter(date: entry.date)
+                .lineLimit(1)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
     }
 
+    /// Small takes a shorter title: the full one truncates there at the
+    /// default text size.
+    private var header: some View {
+        WidgetHeader(
+            title: family == .systemSmall ? String(localized: "Accounts") : String(localized: "Account Balances"),
+            icon: "building.columns"
+        )
+    }
+
+    /// Medium, large, and extra-large portrait share this single-column list;
+    /// Medium lists its provider's four, and the larger families as many as fit.
     private var mediumLayout: some View {
         VStack(alignment: .leading, spacing: 6) {
-            ForEach(entry.accounts) { account in
+            header
+            // Medium's four rows fall a few points short under the header at
+            // standard spacing, so Medium packs them as Category Balances does.
+            WidgetFittedRows(items: entry.accounts, spacing: family == .systemMedium ? 4 : 6) { account in
                 HStack(spacing: 6) {
-                    Image(systemName: iconName(for: account.type))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .frame(width: 14)
+                    WidgetRowSymbol(systemName: Self.iconName(for: account.type))
                     Text(account.name)
                         .font(.subheadline)
                         .lineLimit(1)
                     Spacer(minLength: 8)
                     Text(account.formattedBalance)
                         .font(.subheadline.weight(.semibold))
+                        .monospacedDigit()
                         .lineLimit(1)
+                        // Truncate the name, never the balance, at large Dynamic Type sizes.
+                        .layoutPriority(1)
                         .foregroundStyle(balanceColor(for: account))
                 }
             }
-            Spacer(minLength: 0)
-            Text(String(
-                format: String(localized: "Updated %@", locale: locale),
-                WidgetDateFormatting.relative(entry.date, locale: locale)
-            ))
-            .font(.caption2)
-            .foregroundStyle(.tertiary)
+            .frame(maxHeight: .infinity, alignment: .top)
+            WidgetUpdatedFooter(date: entry.date)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
@@ -160,7 +173,9 @@ struct AccountBalanceWidgetView: View {
         return account.balance < 0 ? .red : .primary
     }
 
-    private nonisolated func iconName(for type: String) -> String {
+    /// Also used by the Net Worth and Overview account rows, so every
+    /// account row carries the same symbol.
+    nonisolated static func iconName(for type: String) -> String {
         switch type {
         case "checking": "banknote"
         case "savings": "building.columns"

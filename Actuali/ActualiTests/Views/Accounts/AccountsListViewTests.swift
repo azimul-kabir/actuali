@@ -54,6 +54,17 @@ struct AccountsListViewTests {
         #expect(AccountGroupRowLayout.position(roundsTop: false, roundsBottom: false) == .middle)
     }
 
+    /// A syncing row shows it in the balance's own space: the placeholder
+    /// stays visible and holds still when there is no sync or motion is reduced.
+    @Test func syncingBalanceFadesWithoutDisappearing() {
+        #expect(AccountRow.syncingOpacities(isSyncing: false, reduceMotion: false) == [1])
+        #expect(AccountRow.syncingOpacities(isSyncing: false, reduceMotion: true) == [1])
+        #expect(AccountRow.syncingOpacities(isSyncing: true, reduceMotion: true) == [0.5])
+        let pulse = AccountRow.syncingOpacities(isSyncing: true, reduceMotion: false)
+        #expect(pulse.count == 2)
+        #expect(pulse.allSatisfy { $0 > 0.3 && $0 < 1 })
+    }
+
     @Test func lastAccountRowRoundsWhenNextGroupUsesClearBackground() {
         let nextGroupIsExpanded = true
         #expect(AccountGroupRowLayout.position(roundsTop: false, roundsBottom: nextGroupIsExpanded) == .last)
@@ -319,6 +330,7 @@ struct AccountsListViewTests {
         let partialDue = CreditCardCycle.StatementDue(
             statementBalance: 100_000,
             paymentsSince: 70000,
+            pendingPaymentsSince: 0,
             remainingDue: 30000,
             dueDate: dueDate
         )
@@ -336,6 +348,7 @@ struct AccountsListViewTests {
         let unpaidDue = CreditCardCycle.StatementDue(
             statementBalance: 100_000,
             paymentsSince: 0,
+            pendingPaymentsSince: 0,
             remainingDue: 100_000,
             dueDate: dueDate
         )
@@ -353,6 +366,7 @@ struct AccountsListViewTests {
         let paidDue = CreditCardCycle.StatementDue(
             statementBalance: 100_000,
             paymentsSince: 100_000,
+            pendingPaymentsSince: 0,
             remainingDue: 0,
             dueDate: dueDate
         )
@@ -370,6 +384,7 @@ struct AccountsListViewTests {
         let zeroDue = CreditCardCycle.StatementDue(
             statementBalance: 0,
             paymentsSince: 0,
+            pendingPaymentsSince: 0,
             remainingDue: 0,
             dueDate: dueDate
         )
@@ -396,6 +411,7 @@ struct AccountsListViewTests {
             CreditCardCycle.StatementDue(
                 statementBalance: balance,
                 paymentsSince: balance - remaining,
+                pendingPaymentsSince: 0,
                 remainingDue: remaining,
                 dueDate: DayDate(year: 2026, month: month, day: day)
             )
