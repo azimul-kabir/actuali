@@ -1,0 +1,23 @@
+name: Sync fork (every 2 hours)
+
+# Fork-only companion to sync-with-upstream.yml, which upstream ships and
+# runs daily. The schedule lives in its own file so upstream edits to that
+# one can't conflict with it. SYNC_TOKEN (fine-grained PAT: Contents +
+# Workflows write) lets the sync merge upstream changes to .github/workflows.
+
+on:
+  schedule:
+    - cron: '0 */2 * * *'   # every 2 hours, on the hour (UTC)
+  workflow_dispatch:
+
+concurrency: sync-fork
+
+jobs:
+  sync:
+    if: github.repository == 'azimul-kabir/actuali'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Sync with upstream
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: gh repo sync ${{ github.repository }} --branch main
