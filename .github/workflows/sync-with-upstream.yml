@@ -25,5 +25,9 @@ jobs:
       - uses: actions/checkout@v7
       - name: Sync with upstream
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # GITHUB_TOKEN can't merge upstream commits that touch
+          # .github/workflows, so the sync fails whenever upstream changes CI.
+          # A SYNC_TOKEN secret (fine-grained PAT: Contents + Workflows write)
+          # gets past that; without one this falls back to the old behavior.
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
         run: gh repo sync ${{ github.repository }} --branch main
