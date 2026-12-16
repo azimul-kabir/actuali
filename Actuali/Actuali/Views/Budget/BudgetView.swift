@@ -71,7 +71,6 @@ struct BudgetView: View {
     @EnvironmentObject var budgetStore: BudgetStore
     @Environment(\.locale) private var locale
     @Environment(\.sideMargin) private var sideMargin
-    @State private var targetSymbols: [String: String] = [:]
     @State private var selectedMonth = currentMonthString()
     @State private var editingBudgetAmount: EditBudgetAmountTarget?
     @State private var editingCategoryGroup: CategoryGroup?
@@ -168,19 +167,8 @@ struct BudgetView: View {
         NavigationStack {
             Group {
                 if let budget = budgetStore.currentBudgetMonth {
-                    let showGoals = budgetStore.goalTemplatesEnabled && budgetStore.showGoalIcons
                     loadedBudgetContent(budget)
                         .modifier(CategoryIconPicker(budgetID: budgetStore.currentBudgetId))
-                        .environment(\.targetSymbols, targetSymbols)
-                        .task(id: showGoals ? budgetStore.dataVersion : nil) {
-                            guard showGoals else {
-                                targetSymbols = [:]
-                                return
-                            }
-                            let symbols = await budgetStore.categoryTargetSymbols()
-                            guard !Task.isCancelled else { return }
-                            targetSymbols = symbols
-                        }
                 } else if !budgetStore.isLoading {
                     ContentUnavailableView(
                         "No Budget Loaded",
@@ -337,7 +325,8 @@ struct BudgetView: View {
         let isCollapsed = collapsedGroups.contains(group.id)
         Section {
             if !isCollapsed {
-                ForEach(group.categories) { category in
+                ForEach(group.categories) { row in
+                    let category = budgetStore.categoryForProgress(row)
                     CompactCategoryBudgetRow(
                         category: category,
                         isHidden: category.hidden,
@@ -962,7 +951,8 @@ struct BudgetView: View {
         let isCollapsed = collapsedGroups.contains(group.id)
         Section {
             if !isCollapsed {
-                cleanCard(group.categories) { category in
+                cleanCard(group.categories) { row in
+                    let category = budgetStore.categoryForProgress(row)
                     CleanCategoryBudgetRow(
                         category: category,
                         isHidden: category.hidden,
@@ -1463,7 +1453,7 @@ struct CleanCategoryBudgetRow: View {
                 } label: {
                     HStack(spacing: 6) {
                         if budgetStore.showCategoryStatusDots {
-                            CompactCategoryStatusDot(state: category.progressState)
+                            CompactCategoryStatusDot(state: category.statusState)
                         }
                         CategoryIcon(id: category.categoryId)
                         Text(category.categoryName)
@@ -1576,11 +1566,7 @@ struct CleanCategoryBudgetRow: View {
     }
 
     private var balanceTint: Color {
-        balanceColor(
-            category,
-            goalsEnabled: budgetStore.goalTemplatesEnabled,
-            isMasked: budgetStore.hideBalances
-        )
+        budgetStore.categoryBalanceColor(for: category)
     }
 }
 
@@ -1662,30 +1648,54 @@ struct CategoryRowContextMenu: ViewModifier {
     }
 }
 
-/// Balance color with goal awareness — port of the web's
-/// `makeBalanceAmountStyle`: negative is always red; with goal templates
-/// enabled and a goal on the row, orange marks an underfunded goal and green
-/// a funded one; otherwise exactly zero is gray, as the web's
-/// `makeAmountGrey` makes it, and money left is green. Both Budget styles
-/// use it as is, so an empty category reads the same in each (GH #909).
-/// A masked amount stays neutral, so with Hide Balances on the Available
-/// amount and its rollover arrow don't give the balance away. The rest of
-/// the row (the status dot and progress bar) still shows the status, which
-/// GH #913 left open: it shows a status rather than an amount.
-func balanceColor(_ category: CategoryBudget, goalsEnabled: Bool, isMasked: Bool) -> Color {
-    balanceTone(category, goalsEnabled: goalsEnabled).color(hidden: isMasked)
+/// The balance pill's color, as Actua draws it: the status color (the user's
+/// pick or its default) of the target's progress with goal templates on, else
+/// of the row's own state. Exactly zero stays gray unless a goal is still in
+/// progress. A masked amount stays neutral, so with Hide Balances on the
+/// Available amount and its rollover arrow don't give the balance away. The
+/// rest of the row (the status dot and progress bar) still shows the status,
+/// which GH #913 left open: it shows a status rather than an amount.
+func balanceColor(
+    _ category: CategoryBudget,
+    goalsEnabled: Bool,
+    isMasked: Bool,
+    statusColor: (CategoryProgressState) -> Color
+) -> Color {
+    let tone = balanceTone(category, goalsEnabled: goalsEnabled)
+    if isMasked {
+        return .primary
+    }
+    switch tone {
+    case .muted: return .secondary
+    case .overspent: return statusColor(.overspent)
+    case .warning: return statusColor(.goalInProgress)
+    case .overfunded: return statusColor(.goalOverfunded)
+    case .positive: return statusColor(goalsEnabled ? category.balancePillState : category.progressState)
+    }
 }
 
-/// What `balanceColor` shows, as a tone rather than a color, so the widgets
+extension BudgetStore {
+    func categoryBalanceColor(for category: CategoryBudget) -> Color {
+        balanceColor(
+            category, goalsEnabled: goalTemplatesEnabled, isMasked: hideBalances,
+            statusColor: categoryStatusDotColor(for:)
+        )
+    }
+}
+
+/// What the balance shows, as a tone rather than a color, so the widgets
 /// can be sent the same answer and follow the Budget tab.
 func balanceTone(_ category: CategoryBudget, goalsEnabled: Bool) -> CategoryBalanceTone {
     if category.isOverspent {
         return .overspent
     }
-    if goalsEnabled, category.goal != nil {
-        return category.isGoalUnderfunded ? .warning : .positive
+    switch goalsEnabled ? category.balancePillState : category.progressState {
+    case .goalInProgress: return .warning
+    case .goalOverfunded: return .overfunded
+    // A funded goal stays green at zero, as on the web (GH #909).
+    case .goalReached: return .positive
+    default: return CategoryBalanceTone(available: category.available)
     }
-    return CategoryBalanceTone(available: category.available)
 }
 
 /// To Budget and the tracking budget's Saved / Projected: red below zero,
@@ -2493,6 +2503,9 @@ extension CategoryProgressState {
         case .spending: ReportStrings.text("budget.status.partiallySpent", locale: locale, bundle: bundle)
         case .funded: ReportStrings.text("budget.status.funded", locale: locale, bundle: bundle)
         case .unassigned: ReportStrings.text("budget.status.noMoneyAssigned", locale: locale, bundle: bundle)
+        case .goalInProgress: ReportStrings.text("budget.status.goalInProgress", locale: locale, bundle: bundle)
+        case .goalReached: ReportStrings.text("budget.status.goalReached", locale: locale, bundle: bundle)
+        case .goalOverfunded: ReportStrings.text("budget.status.goalOverfunded", locale: locale, bundle: bundle)
         }
     }
 }
@@ -2501,7 +2514,15 @@ extension CategoryBudget {
     /// What VoiceOver reads for the row's progress bar. The widgets read
     /// the same words, which the app writes into their snapshot.
     func progressAccessibilityLabel(locale: Locale) -> String {
-        ReportStrings.format(
+        if usesGoalProgress {
+            return ReportStrings.format(
+                "%@, %lld percent of goal",
+                statusState.statusText(locale: locale),
+                Int64((progressFraction(inverted: false) * 100).rounded()),
+                locale: locale
+            )
+        }
+        return ReportStrings.format(
             "%@, spent %lld percent of available",
             progressState.statusText(locale: locale),
             Int64((progressFraction * 100).rounded()),
@@ -2523,11 +2544,11 @@ struct CategoryProgressBar: View {
     }
 
     private var statusColor: Color {
-        budgetStore.categoryStatusDotColor(for: category.progressState)
+        budgetStore.categoryStatusDotColor(for: category.statusState)
     }
 
     private var trackTint: Color {
-        category.progressState.trackColor(status: statusColor, inverted: budgetStore.showInverseBudgetProgressBars)
+        category.statusState.trackColor(status: statusColor, inverted: budgetStore.showInverseBudgetProgressBars)
     }
 
     var body: some View {

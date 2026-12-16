@@ -534,7 +534,7 @@ struct CompactCategoryBudgetRow: View {
                         amount: category.available,
                         isBalance: true,
                         balanceColor: categoryBalanceColor,
-                        goalCategory: category
+                        badge: budgetStore.goalBadge(for: category, targetSymbol: category.goalTarget?.firstKind.map(BudgetStore.targetSymbol))
                     )
                     .frame(maxWidth: .infinity, alignment: .trailing)
                 }
@@ -599,7 +599,7 @@ struct CompactCategoryBudgetRow: View {
         } label: {
             HStack(spacing: 6) {
                 if showsStatusDots {
-                    CompactCategoryStatusDot(state: category.progressState)
+                    CompactCategoryStatusDot(state: category.statusState)
                 }
                 CategoryIcon(id: category.categoryId, compact: true)
                 Text(category.categoryName)
@@ -628,11 +628,7 @@ struct CompactCategoryBudgetRow: View {
     }
 
     private var categoryBalanceColor: Color {
-        balanceColor(
-            category,
-            goalsEnabled: budgetStore.goalTemplatesEnabled,
-            isMasked: budgetStore.hideBalances
-        )
+        budgetStore.categoryBalanceColor(for: category)
     }
 
     private var monthTransactionsLabel: String {
@@ -658,7 +654,7 @@ struct CompactCategoryBudgetRow: View {
     private var detailAccessibilityLabel: String {
         CompactBudgetAccessibility.details(
             category: category.categoryName,
-            status: showsStatusDots ? category.progressState.statusText(locale: locale, bundle: .main) : nil,
+            status: showsStatusDots ? category.statusState.statusText(locale: locale, bundle: .main) : nil,
             locale: locale,
             bundle: .main
         )
@@ -1008,40 +1004,50 @@ struct CompactIncomeCategoryRow: View {
     }
 }
 
-private struct CompactAmountText: View {
+struct CompactAmountText: View {
     @EnvironmentObject private var budgetStore: BudgetStore
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    @ScaledMetric(relativeTo: .footnote) private var baseSize: CGFloat = 13
 
     let amount: Int
     var isBalance = false
     var balanceColor: Color?
-    /// The category whose goal icon sits inside the pill.
-    var goalCategory: CategoryBudget?
+    var badge: GoalBadge?
 
     var body: some View {
-        HStack(spacing: 3) {
-            if let goalCategory {
-                GoalIcon(category: goalCategory)
+        let value = budgetStore.displayBalance(amount)
+        Group {
+            if let badge, !dynamicTypeSize.isAccessibilitySize {
+                // Inline SF Symbols keep their size when minimumScaleFactor shrinks the digits.
+                ViewThatFits(in: .horizontal) {
+                    ForEach([1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.35], id: \.self) { scale in
+                        HStack(spacing: 3 * scale) {
+                            GoalBadgeView(badge: badge, size: baseSize * scale * 0.92)
+                            Text(value)
+                                .font(.system(size: baseSize * scale, weight: .semibold))
+                                .animatedAmount(value)
+                        }
+                    }
+                }
+            } else {
+                Text(value)
+                    .animatedAmount(value)
+                    .font(.footnote.weight(isBalance ? .semibold : .regular))
+                    .minimumScaleFactor(dynamicTypeSize.isAccessibilitySize ? 1 : 0.35)
             }
-            amountText
         }
+        .monospacedDigit()
+        .lineLimit(1)
+        // Keep the natural height on progress rows, but let the last size truncate to width.
+        .fixedSize(horizontal: false, vertical: true)
+        .allowsTightening(!dynamicTypeSize.isAccessibilitySize)
         .foregroundStyle(foregroundColor)
         .balancePill(
             foregroundColor,
             isMasked: budgetStore.hideBalances,
             active: isBalance && budgetStore.showBalancePills
         )
-    }
-
-    private var amountText: some View {
-        Text(budgetStore.displayBalance(amount))
-            .font(.footnote.weight(isBalance ? .semibold : .regular))
-            .monospacedDigit()
-            .lineLimit(1)
-            .minimumScaleFactor(dynamicTypeSize.isAccessibilitySize ? 1 : 0.35)
-            .allowsTightening(!dynamicTypeSize.isAccessibilitySize)
-            .animatedAmount(budgetStore.displayBalance(amount))
-            .accessibilityLabel(budgetStore.displayBalance(amount))
     }
 
     private var foregroundColor: Color {

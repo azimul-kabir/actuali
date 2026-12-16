@@ -349,8 +349,8 @@ struct CompactBudgetPresentationTests {
         var underfunded = category(budgeted: 5000, spent: 0, available: 5000)
         underfunded.goal = 10000
 
-        #expect(balanceColor(underfunded, goalsEnabled: true, isMasked: false) == .orange)
-        #expect(balanceColor(underfunded, goalsEnabled: false, isMasked: false) == .green)
+        #expect(balanceColor(underfunded, goalsEnabled: true, isMasked: false, statusColor: \.tint) == CategoryProgressState.goalInProgress.tint)
+        #expect(balanceColor(underfunded, goalsEnabled: false, isMasked: false, statusColor: \.tint) == CategoryProgressState.funded.tint)
     }
 
     /// GH #909: exactly zero is gray in both styles, like the web's
@@ -358,15 +358,15 @@ struct CompactBudgetPresentationTests {
     /// are on — a funded goal stays green at zero, as on the web.
     @Test func balanceColorGraysAZeroBalance() {
         let empty = category(budgeted: 5000, spent: -5000, available: 0)
-        #expect(balanceColor(empty, goalsEnabled: false, isMasked: false) == .secondary)
-        #expect(balanceColor(empty, goalsEnabled: true, isMasked: false) == .secondary)
-        #expect(balanceColor(category(budgeted: 5000, spent: -4000, available: 1000), goalsEnabled: false, isMasked: false) == .green)
-        #expect(balanceColor(category(budgeted: 5000, spent: -6000, available: -1000), goalsEnabled: false, isMasked: false) == .red)
+        #expect(balanceColor(empty, goalsEnabled: false, isMasked: false, statusColor: \.tint) == .secondary)
+        #expect(balanceColor(empty, goalsEnabled: true, isMasked: false, statusColor: \.tint) == .secondary)
+        #expect(balanceColor(category(budgeted: 5000, spent: -4000, available: 1000), goalsEnabled: false, isMasked: false, statusColor: \.tint) == CategoryProgressState.spending.tint)
+        #expect(balanceColor(category(budgeted: 5000, spent: -6000, available: -1000), goalsEnabled: false, isMasked: false, statusColor: \.tint) == CategoryProgressState.overspent.tint)
 
         var funded = empty
         funded.goal = 5000
-        #expect(balanceColor(funded, goalsEnabled: true, isMasked: false) == .green)
-        #expect(balanceColor(funded, goalsEnabled: false, isMasked: false) == .secondary)
+        #expect(balanceColor(funded, goalsEnabled: true, isMasked: false, statusColor: \.tint) == CategoryProgressState.goalReached.tint)
+        #expect(balanceColor(funded, goalsEnabled: false, isMasked: false, statusColor: \.tint) == .secondary)
     }
 
     /// Hide Balances keeps the Available amount and the rollover arrow
@@ -378,7 +378,7 @@ struct CompactBudgetPresentationTests {
         underfunded.goal = 10000
         let plain = [-1000, 0, 1000].map { category(budgeted: 5000, spent: $0 - 5000, available: $0) }
         for row in plain + [funded, underfunded] {
-            #expect(balanceColor(row, goalsEnabled: true, isMasked: true) == .primary)
+            #expect(balanceColor(row, goalsEnabled: true, isMasked: true, statusColor: \.tint) == .primary)
         }
     }
 
@@ -452,6 +452,27 @@ struct CompactBudgetPresentationTests {
             let expected = style == .dark ? UIColor.black : UIColor.white
             #expect(BudgetView.uncategorizedFill.resolvedColor(with: traits) == expected)
         }
+    }
+
+    @Test @MainActor func amountKeepsNaturalHeightInShortRows() throws {
+        let renderer = ImageRenderer(content: CompactAmountText(amount: 1234)
+            .environmentObject(BudgetStore.previewInstance()))
+        let natural = try #require(renderer.uiImage)
+        renderer.proposedSize = ProposedViewSize(width: 90, height: 8)
+        let short = try #require(renderer.uiImage)
+        #expect(short.size.height == natural.size.height)
+    }
+
+    @Test(arguments: [GoalBadge.Glyph.symbol("target"), .ring(0.5)]) @MainActor func longGoalBalanceStaysInsideItsColumn(glyph: GoalBadge.Glyph) throws {
+        let badge = GoalBadge(glyph: glyph, label: "Has a target")
+        let renderer = ImageRenderer(content: CompactAmountText(amount: -12_345_678_901, isBalance: true, badge: badge)
+            .environmentObject(BudgetStore.previewInstance())
+            .dynamicTypeSize(.xxxLarge))
+        let fullSize = try #require(renderer.uiImage)
+        renderer.proposedSize = ProposedViewSize(width: 60, height: nil)
+        let image = try #require(renderer.uiImage)
+        #expect(image.size.width <= 60)
+        #expect(image.size.height < fullSize.size.height)
     }
 
     /// Fusing squares corners, never the card's size. The corners themselves are
