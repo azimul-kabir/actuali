@@ -3,9 +3,9 @@ import SwiftUI
 struct SubscriptionsReportView: View {
     @EnvironmentObject private var store: BudgetStore
     @State private var candidates: [SubscriptionCandidate]?
-    @AppStorage(LLMSettings.enabledKey) private var aiEnabled = false
-    @State private var likely: Set<String>?
     @State private var loadError: String?
+    @State private var creating: String?
+    @State private var createError: String?
 
     var body: some View {
         Group {
@@ -27,51 +27,27 @@ struct SubscriptionsReportView: View {
                                     .accessibilityIdentifier("subscriptions.totalScope")
                             }
                         }
-                        let names = Set(candidates.compactMap(\.latest.payeeName).filter { !$0.isEmpty }).sorted()
-                        if !names.isEmpty {
-                            AIReviewSection(
-                                feature: .subscriptions, header: "Possible subscriptions", action: "Identify likely subscriptions",
-                                setup: "Set up AI in More → AI Assistant to identify likely subscriptions.",
-                                actionID: "subscriptions.identify", provided: .init(recurringPayees: names),
-                                prompt: SubscriptionAI.prompt, parse: SubscriptionAI.matchingPayees, result: $likely
-                            ) { matches in
-                                let selected = candidates.filter { matches.contains($0.latest.payeeName ?? "") }
-                                if selected.isEmpty {
-                                    Text("No likely subscriptions identified.")
-                                } else if let cost = Int(exactly: selected.reduce(Int128(0)) { $0 + Int128($1.monthlyCost) }) {
-                                    LabeledContent("Estimated monthly cost of likely subscriptions", value: store.displayBalance(cost))
-                                }
+                        let scheduled = candidates.filter(\.isScheduled)
+                        if !scheduled.isEmpty {
+                            Section("Scheduled recurring charges") {
+                                ForEach(scheduled) { row($0, id: "subscriptions.charge.\($0.id)") }
                             }
-                            .id(names)
                         }
-                        Section("All recurring charges") {
-                            ForEach(candidates) { candidate in
-                                DisclosureGroup {
-                                    ForEach(candidate.charges) { charge in
-                                        LabeledContent(charge.dateFormatted, value: store.displayBalance(-charge.amount))
-                                    }
-                                } label: {
-                                    VStack(alignment: .leading, spacing: 5) {
-                                        LabeledContent(candidate.latest.payeeName ?? String(localized: "Unknown payee"),
-                                                       value: store.displayBalance(candidate.monthlyCost))
-                                        if aiEnabled, let name = candidate.latest.payeeName, likely?.contains(name) == true {
-                                            Label("Likely subscription", systemImage: "sparkles")
-                                                .font(.caption)
+                        let identified = candidates.filter { !$0.isScheduled }
+                        if !identified.isEmpty {
+                            Section {
+                                ForEach(identified) { candidate in
+                                    row(candidate, id: "recurring.identified.\(candidate.id)") {
+                                        Button("Create Schedule", systemImage: "calendar.badge.plus") {
+                                            Task { await createSchedule(for: candidate) }
                                         }
-                                        if let account = store.accounts.first(where: { $0.id == candidate.latest.accountId }) {
-                                            Text(account.name)
-                                        }
-                                        HStack {
-                                            frequency(candidate.cadence)
-                                            if candidate.isScheduled {
-                                                Label("Scheduled", systemImage: "calendar")
-                                            }
-                                        }
-                                        .foregroundStyle(.secondary)
-                                        change(candidate.monthlyChange)
+                                        .disabled(creating != nil)
                                     }
                                 }
-                                .accessibilityIdentifier("subscriptions.charge.\(candidate.id)")
+                            } header: {
+                                Text("Identified recurring charges")
+                            } footer: {
+                                Text("These repeat but have no schedule. Expand one to create a schedule for it.")
                             }
                         }
                     }
@@ -82,13 +58,42 @@ struct SubscriptionsReportView: View {
             }
         }
         .navigationTitle("Recurring Charges")
-        .onChange(of: aiEnabled) { likely = nil }
+        .alert("Couldn't Create Schedule", isPresented: Binding(get: { createError != nil }, set: {
+            if !$0 {
+                createError = nil
+            }
+        })) {
+            Button("OK") {}
+        } message: {
+            Text(createError ?? "")
+        }
         .task(id: store.databaseForLogger.map(ObjectIdentifier.init)) {
-            likely = nil
             candidates = nil
             loadError = nil
             await load()
         }
+    }
+
+    private func row(_ candidate: SubscriptionCandidate, id: String, @ViewBuilder action: () -> some View = { EmptyView() }) -> some View {
+        let action = action()
+        return DisclosureGroup {
+            ForEach(candidate.charges) { charge in
+                LabeledContent(charge.dateFormatted, value: store.displayBalance(-charge.amount))
+            }
+            action
+        } label: {
+            VStack(alignment: .leading, spacing: 5) {
+                LabeledContent(candidate.latest.payeeName ?? String(localized: "Unknown payee"),
+                               value: store.displayBalance(candidate.monthlyCost))
+                if let account = store.accounts.first(where: { $0.id == candidate.latest.accountId }) {
+                    Text(account.name)
+                }
+                frequency(candidate.cadence)
+                    .foregroundStyle(.secondary)
+                change(candidate.monthlyChange)
+            }
+        }
+        .accessibilityIdentifier(id)
     }
 
     @ViewBuilder
@@ -115,12 +120,22 @@ struct SubscriptionsReportView: View {
         do {
             let results = try await database.fetchSubscriptions()
             guard !Task.isCancelled, database === store.databaseForLogger else { return }
-            likely = nil
             candidates = results
             loadError = nil
         } catch {
             guard !Task.isCancelled, database === store.databaseForLogger else { return }
             loadError = error.localizedDescription
+        }
+    }
+
+    private func createSchedule(for candidate: SubscriptionCandidate) async {
+        creating = candidate.id
+        defer { creating = nil }
+        do {
+            _ = try await store.createSchedules([candidate.scheduleFields])
+            await load()
+        } catch {
+            createError = error.localizedDescription
         }
     }
 }
