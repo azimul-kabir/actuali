@@ -132,3 +132,19 @@ struct CategoryPickerTests {
         #expect(!CategoryPickerView.awaitsBalances(month: nil, loaded: [:]))
     }
 }
+
+/// The pickers' search field takes the keyboard as it joins the window, which
+/// is when the push begins, so the keyboard rises with the slide.
+@MainActor
+struct PickerSearchAutofocusTests {
+    @Test func autofocusClaimsFirstResponderOnWindowAttach() {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 375, height: 800))
+        window.rootViewController = UIViewController()
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        let field = AmountInputField.AutofocusTextField()
+        field.wantsAutofocus = true
+        window.rootViewController?.view.addSubview(field)
+        #expect(field.isFirstResponder)
+    }
+}

@@ -2526,20 +2526,12 @@ struct CategoryPickerView: View {
         .navigationBarTitleDisplayMode(.inline)
         .safeAreaInset(edge: .top, spacing: 0) {
             PickerSearchBar(text: $searchText, clearButtonIdentifier: "categoryPicker.clearSearch") {
-                CategorySearchField(text: $searchText, isFocused: $searchFocused)
+                CategorySearchField(text: $searchText, isFocused: $searchFocused, autofocus: autofocusSearch)
             }
         }
-        // The navigation transition must settle before UIKit can claim the
-        // first responder for this destination.
         .task(id: balanceMonth) {
             guard let balanceMonth else { return }
             balances = await Self.availableBalances(in: budgetStore.budgetMonth(balanceMonth))
-        }
-        .task {
-            guard autofocusSearch else { return }
-            try? await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled else { return }
-            searchFocused = true
         }
     }
 
@@ -2570,10 +2562,15 @@ struct CategoryPickerView: View {
 
 /// The native `.searchFocused` path did not present the keyboard for this
 /// navigation destination on the deployment-floor simulator, so this field
-/// owns the first-responder request directly.
+/// owns the first-responder request directly. `autofocus` claims it the moment
+/// the field joins the window, which is at the start of the push, so the
+/// keyboard rises with the slide instead of after a timed wait.
 struct CategorySearchField: UIViewRepresentable {
     @Binding var text: String
     @Binding var isFocused: Bool
+    var autofocus = false
+    var placeholder = String(localized: "Search categories")
+    var identifier = "categoryPicker.search"
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -2581,12 +2578,12 @@ struct CategorySearchField: UIViewRepresentable {
 
     func makeUIView(context: Context) -> AmountInputField.AutofocusTextField {
         let field = AmountInputField.AutofocusTextField()
-        field.placeholder = String(localized: "Search categories")
+        field.placeholder = placeholder
         // Match the SwiftUI `TextField` the payee and account pickers put in
         // the same bar: body text that follows Dynamic Type.
         field.font = .preferredFont(forTextStyle: .body)
         field.adjustsFontForContentSizeCategory = true
-        field.accessibilityIdentifier = "categoryPicker.search"
+        field.accessibilityIdentifier = identifier
         field.autocapitalizationType = .none
         field.autocorrectionType = .no
         field.returnKeyType = .done
@@ -2596,7 +2593,7 @@ struct CategorySearchField: UIViewRepresentable {
             action: #selector(Coordinator.textChanged),
             for: .editingChanged
         )
-        field.wantsAutofocus = isFocused
+        field.wantsAutofocus = isFocused || autofocus
         return field
     }
 
@@ -2616,7 +2613,7 @@ struct CategorySearchField: UIViewRepresentable {
         if uiView.text != text {
             uiView.text = text
         }
-        uiView.wantsAutofocus = isFocused
+        uiView.wantsAutofocus = isFocused || autofocus
         if isFocused, uiView.window != nil, !uiView.isFirstResponder {
             DispatchQueue.main.async {
                 guard uiView.window != nil, !uiView.isFirstResponder else { return }

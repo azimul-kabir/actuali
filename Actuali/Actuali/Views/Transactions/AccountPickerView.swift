@@ -10,7 +10,7 @@ struct AccountPickerView: View {
     @Binding var selectedAccountId: String
     let accounts: [Account]
     @State private var searchText = ""
-    @FocusState private var isSearchFocused: Bool
+    @State private var isSearchFocused = false
 
     var body: some View {
         List {
@@ -27,21 +27,14 @@ struct AccountPickerView: View {
         }
         .safeAreaInset(edge: .top, spacing: 0) {
             PickerSearchBar(text: $searchText, clearButtonIdentifier: "accountPicker.clearSearch") {
-                TextField(String(localized: "Search accounts"), text: $searchText)
-                    .focused($isSearchFocused)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .submitLabel(.done)
-                    .onSubmit { isSearchFocused = false }
-                    .accessibilityIdentifier("accountPicker.searchField")
+                CategorySearchField(
+                    text: $searchText,
+                    isFocused: $isSearchFocused,
+                    autofocus: true,
+                    placeholder: String(localized: "Search accounts"),
+                    identifier: "accountPicker.searchField"
+                )
             }
-        }
-        // The navigation transition must settle before UIKit can claim the
-        // first responder for this destination.
-        .task {
-            try? await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled else { return }
-            isSearchFocused = true
         }
     }
 
