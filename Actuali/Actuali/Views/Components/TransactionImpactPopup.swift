@@ -112,7 +112,9 @@ private struct TransactionImpactGlass: ViewModifier {
             if #available(iOS 26.0, *) {
                 content.glassEffect(.regular.tint(Color.accentColor.opacity(0.18)).interactive(), in: .capsule)
             } else {
-                content.background(.regularMaterial, in: Capsule())
+                content
+                    .background(.regularMaterial, in: Capsule())
+                    .background(Color.accentColor.opacity(0.18), in: Capsule())
             }
         }
         .shadow(color: .black.opacity(0.18), radius: 12, y: 6)
