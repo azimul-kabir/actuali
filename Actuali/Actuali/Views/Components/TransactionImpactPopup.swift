@@ -44,10 +44,6 @@ private struct TransactionImpactCard: View {
 
     @State private var stage = Stage.before
 
-    private var accent: Color {
-        cue.isExpense ? .red : .green
-    }
-
     /// The month is named only when it isn't the current one, so a change to
     /// an older transaction doesn't look like it hit this month's balance.
     private var monthTitle: String? {
@@ -76,7 +72,7 @@ private struct TransactionImpactCard: View {
             // One slot; each new value slides up into it.
             Text(value)
                 .font(.headline.monospacedDigit())
-                .foregroundStyle(stage == .before ? Color.primary : accent)
+                .foregroundStyle(stage == .before ? Color.primary : Color.accentColor)
                 .lineLimit(1)
                 .id(stage)
                 .transition(reduceMotion ? .identity : .asymmetric(
