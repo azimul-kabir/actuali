@@ -212,7 +212,7 @@ struct AccountIconPickerSheet: View {
             URLQueryItem(name: "client", value: "SOCIAL"),
             URLQueryItem(name: "type", value: "FAVICON"),
             URLQueryItem(name: "fallback_opts", value: "TYPE,SIZE,URL"),
-            URLQueryItem(name: "url", value: "http://\(host)"),
+            URLQueryItem(name: "url", value: "https://\(host)"),
             URLQueryItem(name: "size", value: "\(size)"),
         ]
         return components.url
@@ -271,7 +271,7 @@ struct AccountIconPickerSheet: View {
             }
             dismiss()
         }
-        .safeAreaInset(edge: .bottom) {
+        .pinnedBar(edge: .bottom) {
             HStack(spacing: 22) {
                 ForEach(tints, id: \.hex) { tint in
                     Button {
@@ -291,7 +291,6 @@ struct AccountIconPickerSheet: View {
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 14)
-            .background(.bar)
         }
     }
 }
