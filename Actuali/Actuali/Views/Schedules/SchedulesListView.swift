@@ -137,6 +137,7 @@ struct SchedulesListView: View {
                 } label: {
                     Label("Calendar", systemImage: "calendar")
                 }
+                .tint(.primary)
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
@@ -150,6 +151,7 @@ struct SchedulesListView: View {
                 } label: {
                     Label(ReportStrings.text("Options", locale: locale), systemImage: "ellipsis")
                 }
+                .tint(.primary)
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
@@ -158,6 +160,7 @@ struct SchedulesListView: View {
                     Label(ReportStrings.text("Add Schedule", locale: locale), systemImage: "plus")
                 }
                 .disabled(budgetStore.accounts.allSatisfy(\.closed))
+                .tint(.primary)
             }
         }
         .refreshable { await budgetStore.loadSchedules() }
@@ -305,7 +308,7 @@ struct ScheduleRow: View {
                     Text(budgetStore.displayBalance(runningBalance))
                         .font(.caption)
                         .monospacedDigit()
-                        .foregroundStyle(balanceColor(for: runningBalance))
+                        .foregroundStyle(balanceColor(for: runningBalance, accent: budgetStore.accent))
                 }
                 if showsNextDate {
                     Text(nextDateText)
