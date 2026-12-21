@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import GRDB
+import struct SwiftUI.Color
 import class SwiftUI.UIHostingController
 import Testing
 @testable import Actuali
@@ -342,6 +343,32 @@ struct TransactionImpactTests {
     }
 
     @Test
+    func bulkCategorizingShowsEachMovedCategory() async throws {
+        let (database, url) = try await makeDatabase()
+        let store = try await makeStore(database)
+        defer {
+            store.closeDatabaseForTesting()
+            try? FileManager.default.removeItem(at: url)
+        }
+        let a = transaction("bulk-a", amount: -1000)
+        let b = transaction("bulk-b", amount: -500)
+        try database.insertTransaction(a)
+        try database.insertTransaction(b)
+        // July's new balance carries into August, but the August row is locked.
+        var locked = transaction("bulk-locked", amount: -200)
+        locked.date = 20_260_810
+        locked.reconciled = true
+        try database.insertTransaction(locked)
+
+        await store.setCategory("cat-fun", for: [a, b, locked])
+
+        let cues = store.transactionImpactCues
+        #expect(cues.map(\.month) == ["2026-07", "2026-07"])
+        #expect(cues.first { $0.categoryId == "cat-food" }?.deltaCents == 1500)
+        #expect(cues.first { $0.categoryId == "cat-fun" }?.deltaCents == -1500)
+    }
+
+    @Test
     func failedWritesAndUnchangedBalancesShowNothing() async throws {
         let (database, url) = try await makeDatabase()
         let store = try await makeStore(database)
@@ -369,6 +396,26 @@ struct TransactionImpactTests {
         }
         let cue = TransactionImpactCue(categoryId: "cat-food", categoryName: "Groceries", month: "2020-01", balanceBeforeCents: 1000, balanceAfterCents: 500)
         #expect(store.spokenImpactText(cue).contains(MonthPicker.title(for: "2020-01")))
+    }
+
+    @Test
+    func stagedBalancesFinishBeforeDismissal() {
+        typealias Stage = TransactionImpactCard.Stage
+        let transitions = Stage.transitions
+        let holds = transitions.map(\.hold)
+        #expect(holds == [0.9, 1.3])
+        #expect(holds.reduce(0, +) + Stage.animationSeconds < TransactionImpact.autoDismissSeconds)
+
+        func values(before: Int, after: Int) -> [(text: String, color: Color)] {
+            let cue = TransactionImpactCue(categoryId: "food", categoryName: "Food", month: "2026-07", balanceBeforeCents: before, balanceAfterCents: after)
+            return ([Stage.before] + transitions.map(\.stage)).map { $0.value(for: cue, format: String.init) }
+        }
+        let expense = values(before: 100, after: 70)
+        #expect(expense.map(\.text) == ["100", "-30", "70"])
+        #expect(expense.map(\.color) == [.primary, .red, .primary])
+        let refund = values(before: -100, after: -70)
+        #expect(refund.map(\.text) == ["-100", "+30", "-70"])
+        #expect(refund.map(\.color) == [.primary, .green, .red])
     }
 
     @Test(.timeLimit(.minutes(5)))

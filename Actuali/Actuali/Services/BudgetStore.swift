@@ -2733,6 +2733,18 @@ final class BudgetStore: ObservableObject {
         return try await database.mostRecentCategoryId(forPayeeId: payeeId)
     }
 
+    /// Categories of the latest transactions, newest first, each once. Empty
+    /// when the budget can't be read: suggestions are a shortcut, not data.
+    func recentCategoryIds(limit: Int) async -> [String] {
+        guard let database else { return [] }
+        do {
+            return try await database.recentCategoryIds(limit: limit)
+        } catch {
+            logger.error("recentCategoryIds failed: \(error.localizedDescription, privacy: .public)")
+            return []
+        }
+    }
+
     /// `id` if that category still exists, else nil — so a category deleted
     /// since a shortcut was configured is dropped instead of written as a
     /// dangling id.
@@ -8201,6 +8213,7 @@ final class BudgetStore: ObservableObject {
             return
         }
         let name = categoryGroups.flatMap(\.categories).first { $0.id == categoryId }?.name
+        var originals: [Transaction] = []
         var updated: [Transaction] = []
         var locked = 0
         var unsupported = 0
@@ -8210,6 +8223,7 @@ final class BudgetStore: ObservableObject {
             } else if tx.isParent || tx.transferId != nil || tx.transferAcct != nil {
                 unsupported += 1
             } else {
+                originals.append(tx)
                 var copy = tx
                 copy.categoryId = categoryId
                 copy.categoryName = name
@@ -8218,12 +8232,14 @@ final class BudgetStore: ObservableObject {
         }
         reportSkipped(locked: locked, unsupported: unsupported)
         guard !updated.isEmpty else { return }
-        do {
-            try await syncClient.updateTransactions(updated, changedFields: ["category"])
-        } catch {
-            self.error = String(format: String(localized: "Failed to categorize transaction: %@"), error.localizedDescription)
+        await withImpactCue(for: originals + updated) {
+            do {
+                try await syncClient.updateTransactions(updated, changedFields: ["category"])
+            } catch {
+                self.error = String(format: String(localized: "Failed to categorize transaction: %@"), error.localizedDescription)
+            }
+            await refreshDataOnly()
         }
-        await refreshDataOnly()
     }
 
     /// Add a `#tag` to the note of several transactions as one sync write,
