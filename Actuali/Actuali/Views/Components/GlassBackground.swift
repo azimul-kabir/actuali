@@ -74,3 +74,63 @@ extension View {
         }
     }
 }
+
+extension View {
+    /// A hero card: accent-tinted Liquid Glass on iOS 26, standing in for
+    /// Actua's tinted container, and the same tint as a fill before that.
+    func heroGlass() -> some View {
+        modifier(HeroGlass())
+    }
+}
+
+private struct HeroGlass: ViewModifier {
+    private let shape = RoundedRectangle(cornerRadius: 28, style: .continuous)
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.glassEffect(.regular.tint(Color.accentColor.opacity(0.18)), in: shape)
+        } else {
+            content.background(Color.accentColor.opacity(0.12), in: shape)
+        }
+    }
+}
+
+extension View {
+    /// A pinned section header: an opaque bar before iOS 26. On iOS 26 just the
+    /// title, as the pinned bar's scroll edge effect softens the rows under it.
+    @ViewBuilder
+    func glassSectionBar(fill: Color) -> some View {
+        let padded = padding(.horizontal, 16)
+            .frame(maxWidth: .infinity)
+        if #available(iOS 26.0, *) {
+            padded
+        } else {
+            padded.background(fill)
+        }
+    }
+}
+
+extension View {
+    /// A non-interactive glass card on iOS 26 for a summary that sits over
+    /// scrolling content, and the flat `fill` it replaces before that.
+    @ViewBuilder
+    func glassSurface(in shape: some Shape, fill: Color) -> some View {
+        if #available(iOS 26.0, *) {
+            glassEffect(.regular, in: shape)
+        } else {
+            background(fill, in: shape)
+        }
+    }
+}
+
+enum LiquidGlass {
+    /// iOS 26 and later, where the top panels are glass and the system softens
+    /// whatever scrolls beneath them.
+    nonisolated static var isAvailable: Bool {
+        if #available(iOS 26.0, *) {
+            true
+        } else {
+            false
+        }
+    }
+}
