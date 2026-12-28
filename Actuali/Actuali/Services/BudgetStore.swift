@@ -6688,6 +6688,29 @@ final class BudgetStore: ObservableObject {
         } catch is CancellationError {}
     }
 
+    private static func importNotesPreference(_ accountId: String) -> String {
+        "sync-import-notes-\(accountId)"
+    }
+
+    /// Actual's per-account preference, read from the synced budget so a value
+    /// changed in Actual or on another device is reflected here.
+    func bankSyncImportNotesEnabled(for accountId: String) async throws -> Bool {
+        guard let database else { throw BudgetStoreError.syncNotConfigured }
+        let value = try await database.fetchPreference(
+            id: Self.importNotesPreference(accountId)
+        )
+        return (value ?? "true") == "true"
+    }
+
+    /// Write the same preference Actual uses, rather than a device-local setting.
+    func setBankSyncImportNotesEnabled(_ enabled: Bool, for accountId: String) async throws {
+        guard let syncClient else { throw BudgetStoreError.syncNotConfigured }
+        try await syncClient.setPreference(
+            id: Self.importNotesPreference(accountId),
+            value: enabled ? "true" : "false"
+        )
+    }
+
     /// Port of upstream's `isAutomaticSyncDue` (desktop-client
     /// `hooks/useAutomaticBankSync.ts`). The oldest `last_sync` is the
     /// reference, so one fresh account can't hold the rest back, and because
@@ -7257,6 +7280,13 @@ final class BudgetStore: ObservableObject {
         // start day — one request covers every account, so it reaches back as
         // far as the hungriest of them.
         var candidates = download.candidates
+        // Match Actual's synced per-account setting; an absent preference defaults to true.
+        let importNotesEnabled = try await bankSyncImportNotesEnabled(for: target.id)
+        if !importNotesEnabled {
+            for index in candidates.indices {
+                candidates[index].notes = nil
+            }
+        }
         // The web UI's "Investment Account" checkbox writes this synced
         // preference: the balance syncs, the bank's transactions don't.
         // Upstream reads it in `processBankSyncDownload` and passes
@@ -8535,10 +8565,10 @@ final class BudgetStore: ObservableObject {
 
     /// Cleared balance for one account — the figure reconciliation compares
     /// against the bank. Nil when no budget is open or the read fails.
-    func clearedBalance(accountId: String) async -> Int? {
+    func clearedBalance(accountId: String, through: Int = .max) async -> Int? {
         guard let database else { return nil }
         do {
-            return try await database.clearedBalance(accountId: accountId)
+            return try await database.clearedBalance(accountId: accountId, through: through)
         } catch {
             self.error = error.localizedDescription
             return nil
@@ -8652,6 +8682,137 @@ final class BudgetStore: ObservableObject {
             self.error = String(format: String(localized: "Failed to create adjustment: %@"), error.localizedDescription)
             return false
         }
+    }
+
+    // MARK: - Statement Reconciliation
+
+    struct StatementApplyResult: Sendable, Equatable {
+        var updated: Int
+        var added: Int
+        var deleted: Int
+    }
+
+    /// Fetches non-tombstone transactions within `[periodStart - matchDayRadius, periodEnd + matchDayRadius]`
+    /// and any known `financial_id` values for exact UTR matching.
+    func fetchStatementReconcileWindow(
+        accountId: String,
+        statement: StatementDocument
+    ) async throws -> (transactions: [Transaction], financialIds: [String: String]) {
+        guard let database else { throw BudgetStoreError.syncNotConfigured }
+        let radius = StatementReconciler.matchDayRadius
+        let fromDate = DayDate(yyyymmdd: statement.periodStart)?.adding(days: -radius).yyyymmdd ?? statement.periodStart
+        let toDate = DayDate(yyyymmdd: statement.periodEnd)?.adding(days: radius).yyyymmdd ?? statement.periodEnd
+
+        let rows = try await database.fetchTransactions(
+            accountId: accountId,
+            startDate: fromDate,
+            endDate: toDate,
+            limit: .max
+        )
+
+        let refs = Set(statement.lines.compactMap(\.reference).filter { !$0.isEmpty })
+        var financialIds: [String: String] = [:]
+        if !refs.isEmpty,
+           let window = try? await database.bankSyncWindow(
+               accountId: accountId,
+               from: fromDate,
+               to: toDate,
+               importedIds: refs
+           ) {
+            for row in window {
+                if let ref = row.importedId {
+                    financialIds[row.id] = ref
+                }
+            }
+        }
+        return (rows, financialIds)
+    }
+
+    /// Applies a reviewed `StatementReconcileDraft` in one cohesive batch:
+    /// clears (and optionally locks) matched rows, inserts missing statement
+    /// rows, and soft-deletes rows explicitly marked `.delete`.
+    @discardableResult
+    func applyStatementReconciliation(
+        accountId: String,
+        draft: StatementReconcileDraft
+    ) async throws -> StatementApplyResult {
+        guard let syncClient else {
+            throw BudgetStoreError.syncNotConfigured
+        }
+
+        var updatedRows: [Transaction] = []
+        var originalRows: [Transaction] = []
+        var parentsChanged: [(parent: Transaction, originalPayeeId: String?)] = []
+
+        for pair in draft.matched where pair.isIncluded && !pair.existing.reconciled {
+            var updated = pair.existing
+            updated.cleared = true
+            if draft.lockReconciled {
+                updated.reconciled = true
+            }
+            // A transfer's legs are written together everywhere else; moving one
+            // on its own leaves the pair on different days (see updateTransfer).
+            if draft.useStatementDates, pair.existing.transferId == nil {
+                updated.date = pair.statementLine.date
+            }
+            guard !Self.changedFields(original: pair.existing, updated: updated).isEmpty else { continue }
+            updatedRows.append(updated)
+            originalRows.append(pair.existing)
+            if updated.isParent {
+                parentsChanged.append((updated, pair.existing.payeeId))
+            }
+        }
+
+        if !updatedRows.isEmpty {
+            try await updateTransactions(updatedRows, originals: originalRows)
+        }
+        for item in parentsChanged {
+            try await cascadeSharedFieldsToChildren(of: item.parent, originalPayeeId: item.originalPayeeId)
+        }
+
+        let toAdd = draft.missingInActuali.filter(\.shouldAdd).sorted { $0.line.date < $1.line.date }
+        let prepared = try await syncClient.prepareRules()
+        var added = 0
+        for item in toAdd {
+            let tx = Transaction(
+                id: UUID().uuidString,
+                accountId: accountId,
+                date: item.line.date,
+                amount: item.line.amountCents,
+                payeeId: nil,
+                payeeName: item.line.payee,
+                categoryId: nil,
+                categoryName: nil,
+                notes: item.line.rawDescription.isEmpty ? nil : item.line.rawDescription.replacingOccurrences(of: "#", with: "##"),
+                cleared: true,
+                reconciled: draft.lockReconciled,
+                transferId: nil,
+                isParent: false,
+                parentId: nil,
+                tombstone: false,
+                sortOrder: nil,
+                importedPayee: item.line.rawDescription.isEmpty ? item.line.payee : item.line.rawDescription,
+                financialId: item.line.reference
+            )
+            // A rule can suppress the row, and its bank reference can already exist.
+            if case .inserted = try await syncClient.createTransaction(tx, prepared: prepared, resolvePayeeName: true) {
+                added += 1
+            }
+        }
+
+        let toDelete = draft.missingOnStatement
+            .filter { $0.action == .delete && !$0.transaction.reconciled }
+            .map(\.transaction)
+        if !toDelete.isEmpty {
+            await performDeleteTransactions(toDelete)
+        }
+
+        await refreshDataOnly()
+        return StatementApplyResult(
+            updated: updatedRows.count,
+            added: added,
+            deleted: toDelete.count
+        )
     }
 
     // MARK: - Transaction Form
@@ -9951,6 +10112,7 @@ final class BudgetStore: ObservableObject {
                 clearShortcutInitialSyncAfterSuccessfulSync(for: syncBudgetId)
             }
             await postDueSchedulesIfNeeded()
+            await advancePaidSchedules()
         }
         await refreshDataOnly()
         // Coming to the foreground is when Wallet has new purchases to hand
@@ -10086,27 +10248,36 @@ final class BudgetStore: ObservableObject {
     /// Sink-triggered posting for syncs that finish outside
     /// syncOnForeground() — that path refreshes after posting itself; here
     /// nothing else would republish the register, so refresh when anything
-    /// posted.
+    /// posted or advanced.
     private func postDueSchedulesAfterSync() async {
-        if await postDueSchedulesIfNeeded() > 0 {
+        let posted = await postDueSchedulesIfNeeded()
+        let advanced = await advancePaidSchedules()
+        if posted > 0 || advanced > 0 {
             await refreshDataOnly()
         }
     }
 
     @discardableResult
-    private func postDueSchedulesIfNeeded() async -> Int {
-        guard let client = syncClient,
-              let database,
-              let budgetId = currentBudgetId else { return 0 }
+    private func advancePaidSchedules() async -> Int {
+        await activeSchedulePoster()?.advancePaidSchedules() ?? 0
+    }
+
+    private func activeSchedulePoster() -> SchedulePoster? {
+        guard let client = syncClient, let database else { return nil }
         // Lazy-create; no suspension between this check and the cache write,
         // so two MainActor-interleaved calls still share one instance.
-        let poster: SchedulePoster
-        if let cached = schedulePoster {
-            poster = cached
-        } else {
-            poster = SchedulePoster(database: database, actions: client)
-            schedulePoster = poster
+        if let schedulePoster {
+            return schedulePoster
         }
+        let poster = SchedulePoster(database: database, actions: client)
+        schedulePoster = poster
+        return poster
+    }
+
+    @discardableResult
+    private func postDueSchedulesIfNeeded() async -> Int {
+        guard let budgetId = currentBudgetId,
+              let poster = activeSchedulePoster() else { return 0 }
         let count = await poster.runIfNeeded(budgetId: budgetId)
         guard count > 0 else { return 0 }
         showNotice(Self.schedulePostNoticeText(count: count))
@@ -10306,6 +10477,8 @@ final class BudgetStore: ObservableObject {
     func postScheduleTransaction(_ schedule: ScheduleSummary, today: Bool) async throws {
         guard let syncClient else { throw BudgetStoreError.syncNotConfigured }
         try await syncClient.postScheduleTransaction(schedule, today: today)
+        // Right away rather than after the next sync, so this works offline.
+        await advancePaidSchedules()
         await refreshDataOnly()
     }
 

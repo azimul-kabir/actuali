@@ -1441,7 +1441,8 @@ final class BudgetDatabase: Sendable {
     /// during reconciliation. Same aggregate semantics as the fetchAccounts()
     /// balance query (children count, parents excluded, orphaned children of
     /// tombstoned parents excluded), narrowed to cleared rows.
-    func clearedBalance(accountId: String) async throws -> Int {
+    /// `through` leaves out rows dated after that day.
+    func clearedBalance(accountId: String, through: Int = .max) async throws -> Int {
         try await dbQueue.read { db in
             try Int.fetchOne(db, sql: """
             SELECT COALESCE(SUM(t.amount), 0)
@@ -1449,11 +1450,11 @@ final class BudgetDatabase: Sendable {
             LEFT JOIN transactions p ON p.id = t.parent_id
             WHERE t.acct = ?
               AND t.cleared = 1
-              AND t.date IS NOT NULL
+              AND t.date <= ?
               AND (t.tombstone = 0 OR t.tombstone IS NULL)
               AND \(Self.aliveChildPredicate(parent: "p"))
               AND (t.isParent = 0 OR t.isParent IS NULL)
-            """, arguments: [accountId]) ?? 0
+            """, arguments: [accountId, through]) ?? 0
         }
     }
 
@@ -5260,15 +5261,21 @@ final class BudgetDatabase: Sendable {
         try await dbQueue.read { db in try Self.schedules(db, postableOnly: false) }
     }
 
+    func closedAccountIds() throws -> Set<String> {
+        try dbQueue.read { db in try Self.closedAccountIds(db) }
+    }
+
+    private static func closedAccountIds(_ db: Database) throws -> Set<String> {
+        try Set(String.fetchAll(db, sql: "SELECT id FROM accounts WHERE closed = 1"))
+    }
+
     private static func schedules(_ db: Database, postableOnly: Bool) throws -> [Schedule] {
         guard try db.tableExists("schedules"),
               try db.tableExists("schedules_next_date"),
               try db.tableExists("rules")
         else { return [] }
 
-        let closedAccounts = try Set(String.fetchAll(
-            db, sql: "SELECT id FROM accounts WHERE closed = 1"
-        ))
+        let closedAccounts = try closedAccountIds(db)
 
         let rows = try Row.fetchAll(db, sql: """
         SELECT s.id, s.name, nd.id AS nd_id,
