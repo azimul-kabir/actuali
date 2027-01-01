@@ -50,6 +50,34 @@ enum TransactionBulkEdit {
         return a.transferAcct == b.transferAcct && a.payeeId == b.payeeId
     }
 
+    /// Whether two existing, unsplit ledger entries can be linked as a transfer.
+    ///
+    /// Only `transferId` marks a row as already linked, as in loot-core's
+    /// `validForTransfer`: a rule can leave an imported row with a transfer
+    /// payee and no partner. Split parents and children stay ineligible until
+    /// the operation can handle their related rows as a unit.
+    nonisolated static func canMakeTransfer(_ a: Transaction, _ b: Transaction) -> Bool {
+        guard a.id != b.id,
+              a.accountId != b.accountId,
+              a.transferId == nil,
+              b.transferId == nil,
+              !a.isParent,
+              !b.isParent,
+              a.parentId == nil,
+              b.parentId == nil,
+              !a.tombstone,
+              !b.tombstone else {
+            return false
+        }
+
+        return a.amount.magnitude == b.amount.magnitude && (a.amount < 0) != (b.amount < 0)
+    }
+
+    /// Whether the selected rows require confirmation before a transfer link.
+    nonisolated static func requiresReconciledConfirmation(_ transactions: [Transaction]) -> Bool {
+        transactions.contains(where: \.reconciled)
+    }
+
     /// A transfer can only be merged when its other leg is a live, reciprocal
     /// transaction in the destination account with the opposite amount.
     nonisolated static func isValidTransferPair(
@@ -143,6 +171,8 @@ enum BudgetStoreError: LocalizedError, Equatable {
     case transferAccountsMatch
     case transferAmountNotPositive
     case transferPayeeMissing
+    case invalidTransferSelection
+    case reconciledTransferNeedsConfirmation
     case transferCategoriesMatch
     case transferAmountExceedsSource
     case invalidAmount
@@ -192,6 +222,10 @@ enum BudgetStoreError: LocalizedError, Equatable {
             ReportStrings.text("error.transferAmountNotPositive", locale: locale, bundle: bundle)
         case .transferPayeeMissing:
             ReportStrings.text("error.transferPayeeMissing", locale: locale, bundle: bundle)
+        case .invalidTransferSelection:
+            ReportStrings.text("error.invalidTransferSelection", locale: locale, bundle: bundle)
+        case .reconciledTransferNeedsConfirmation:
+            ReportStrings.text("error.reconciledTransferNeedsConfirmation", locale: locale, bundle: bundle)
         case .transferCategoriesMatch:
             ReportStrings.text("error.transferCategoriesMatch", locale: locale, bundle: bundle)
         case .transferAmountExceedsSource:
@@ -314,6 +348,9 @@ struct CustomHeader: Codable, Identifiable, Equatable {
 @MainActor
 final class BudgetStore: ObservableObject {
     private var categoryFundingTask: Task<Void, Never>?
+    /// The latest icon push. Each push waits for the one before it, so they land in the order the user made them,
+    /// and callers can wait for the row to be written (`deleteSchedule`).
+    private(set) var iconPushTask: Task<Void, Never>?
 
     func enqueueCategoryFunding(
         savedTransactionId: String,
@@ -2319,8 +2356,9 @@ final class BudgetStore: ObservableObject {
             throw TransactionLogger.LoggerError.noBudgetLoaded
         }
         // The local path above needs no network. A missing remote file needs
-        // just one list request, not two back-to-back requests.
-        await fetchRemoteBudgets()
+        // just one list request, not two back-to-back requests. The shortcut
+        // reports its own failure, so no alert may wait in the app.
+        await fetchRemoteBudgets(inBackground: true)
         guard !isEndingServerSession,
               let remote = remoteBudgets.first(where: { $0.id == fileID }),
               remote.groupId?.isEmpty == false else {
@@ -3970,7 +4008,9 @@ final class BudgetStore: ObservableObject {
 
     // MARK: - Budget Management
 
-    func fetchRemoteBudgets() async {
+    /// `inBackground` is for a request nobody asked for: its failure only sets
+    /// `remoteBudgetsLoadFailed`, so working offline isn't met with an alert.
+    func fetchRemoteBudgets(inBackground: Bool = false) async {
         await ensureSavedSessionReady()
         #if DEBUG
         // This UI test seeds a connected session without a server behind it.
@@ -3984,8 +4024,13 @@ final class BudgetStore: ObservableObject {
         // at the same moment. Share one request, so the first to finish can't
         // clear the spinner or the error out from under the other.
         if let remoteBudgetsFetch {
+            // Someone is now waiting on what started in the background.
+            if !inBackground {
+                remoteBudgetsFetchReportsError = true
+            }
             return await remoteBudgetsFetch.value
         }
+        remoteBudgetsFetchReportsError = !inBackground
         let fetch = Task {
             await loadRemoteBudgets()
             // Cleared here, not by the caller: a refresh arriving before the
@@ -4001,6 +4046,9 @@ final class BudgetStore: ObservableObject {
 
     private var remoteBudgetsFetch: Task<Void, Never>?
 
+    /// Whether the running budget list request shows its failure to the user.
+    private var remoteBudgetsFetchReportsError = true
+
     /// Set while `loadDemoData` swaps an open budget for the demo, when no
     /// budget is open only in passing.
     @Published private(set) var isReplacingBudgetWithDemo = false
@@ -4011,7 +4059,9 @@ final class BudgetStore: ObservableObject {
 
     private func loadRemoteBudgets() async {
         isLoading = true
-        error = nil
+        if remoteBudgetsFetchReportsError {
+            error = nil
+        }
 
         do {
             let files = try await serverClient.listFiles()
@@ -4028,7 +4078,9 @@ final class BudgetStore: ObservableObject {
         } catch {
             // Cancelled by logout: this answer belongs to the old session.
             if !Task.isCancelled {
-                self.error = error.localizedDescription
+                if remoteBudgetsFetchReportsError {
+                    self.error = error.localizedDescription
+                }
                 remoteBudgetsLoadFailed = true
             }
         }
@@ -8208,6 +8260,80 @@ final class BudgetStore: ObservableObject {
         return !offBudgetAccountIds.contains(leg) && offBudgetAccountIds.contains(partner)
     }
 
+    /// Link two existing opposite ledger entries as a transfer. This keeps both
+    /// transaction ids, creates no rows, and requires confirmation for reconciled
+    /// entries without changing their reconciled state.
+    @discardableResult
+    func makeTransfer(
+        _ first: Transaction,
+        _ second: Transaction,
+        confirmedReconciled: Bool = false
+    ) async -> Bool {
+        guard let syncClient, let database else {
+            self.error = BudgetStoreError.syncNotConfigured.localizedDescription
+            return false
+        }
+        do {
+            // Selection values can predate a sync or another local edit.
+            guard let first = try await database.fetchTransaction(id: first.id),
+                  let second = try await database.fetchTransaction(id: second.id),
+                  TransactionBulkEdit.canMakeTransfer(first, second) else {
+                self.error = BudgetStoreError.invalidTransferSelection.localizedDescription
+                await refreshDataOnly()
+                return false
+            }
+            guard confirmedReconciled || !TransactionBulkEdit.requiresReconciledConfirmation([first, second]) else {
+                self.error = BudgetStoreError.reconciledTransferNeedsConfirmation.localizedDescription
+                await refreshDataOnly()
+                return false
+            }
+            guard let firstTransferPayee = transferPayee(forAccountId: first.accountId),
+                  let secondTransferPayee = transferPayee(forAccountId: second.accountId) else {
+                self.error = BudgetStoreError.transferPayeeMissing.localizedDescription
+                return false
+            }
+
+            let offBudgetIds = offBudgetAccountIds
+            // Linking existing entries follows Actual's batch action: clear both
+            // categories for accounts with the same budget status, but preserve
+            // both when one account is on-budget and the other is off-budget.
+            let accountsShareBudgetStatus =
+                offBudgetIds.contains(first.accountId) == offBudgetIds.contains(second.accountId)
+
+            var updatedFirst = first
+            updatedFirst.payeeId = secondTransferPayee.id
+            updatedFirst.transferId = second.id
+
+            var updatedSecond = second
+            updatedSecond.payeeId = firstTransferPayee.id
+            updatedSecond.transferId = first.id
+
+            if accountsShareBudgetStatus {
+                updatedFirst.categoryId = nil
+                updatedFirst.categoryName = nil
+                updatedSecond.categoryId = nil
+                updatedSecond.categoryName = nil
+            }
+
+            // One SyncClient write keeps both reciprocal links in the same SQLite transaction.
+            let updates = [
+                (transaction: updatedFirst,
+                 changedFields: Self.changedFields(original: first, updated: updatedFirst)),
+                (transaction: updatedSecond,
+                 changedFields: Self.changedFields(original: second, updated: updatedSecond)),
+            ]
+            try await withImpactCue(for: [first, second]) {
+                try await syncClient.updateTransactions(updates)
+                await refreshDataOnly()
+            }
+            return true
+        } catch {
+            self.error = error.localizedDescription
+            await refreshDataOnly()
+            return false
+        }
+    }
+
     /// Re-save an existing transfer: both legs take the new accounts, amount,
     /// date, notes and cleared state, with payees remapped to the (possibly
     /// re-targeted) accounts' transfer payees. `original` is whichever leg the
@@ -8400,6 +8526,8 @@ final class BudgetStore: ObservableObject {
     /// merkle/clock save and one sync for the whole selection, like
     /// `lockClearedTransactions`.
     func deleteTransactions(_ transactions: [Transaction]) async {
+        let transactions = skippingSplitChildren(transactions)
+        guard !transactions.isEmpty else { return }
         await withImpactCue(for: transactions) {
             await performDeleteTransactions(transactions)
         }
@@ -8478,6 +8606,8 @@ final class BudgetStore: ObservableObject {
 
     /// Duplicate multiple transactions.
     func duplicateTransactions(_ transactions: [Transaction]) async {
+        let transactions = skippingSplitChildren(transactions)
+        guard !transactions.isEmpty else { return }
         await withImpactCue(for: transactions) {
             await performDuplicateTransactions(transactions)
         }
@@ -8601,46 +8731,92 @@ final class BudgetStore: ObservableObject {
     }
 
     /// Bulk update the cleared status of transactions in one batch write.
-    /// Reconciled rows are locked: the row-level path unlocks them only after
-    /// an explicit confirmation, so bulk edits leave them alone. Split
-    /// children follow their parent's cleared state (the cleared piece of
-    /// `cascadeSharedFieldsToChildren`, inlined so the whole selection lands
-    /// in a single merkle/clock save instead of a refresh per child).
+    /// Reconciled rows are locked. Split children resolve to their parent so
+    /// changing one child keeps the parent and its other editable children in
+    /// sync, all in the same merkle/clock save.
     func setClearedStatus(transactions: [Transaction], cleared: Bool) async {
         guard let syncClient else {
             self.error = BudgetStoreError.syncNotConfigured.localizedDescription
             return
         }
-        var updated: [Transaction] = []
-        for tx in transactions where !tx.reconciled && tx.cleared != cleared {
-            var copy = tx
-            copy.cleared = cleared
-            guard tx.isParent, let database else {
-                updated.append(copy)
+
+        var roots: [Transaction] = []
+        var rootIds = Set<String>()
+        var splitParentIds = Set<String>()
+        var lockedIds = Set<String>()
+
+        for tx in transactions {
+            guard !tx.reconciled else {
+                if tx.cleared != cleared {
+                    lockedIds.insert(tx.id)
+                }
                 continue
             }
-            do {
-                var batch = [copy]
-                // Reconciled children are locked for the same reason as
-                // their parents.
-                for child in try await database.fetchChildTransactions(parentId: tx.id)
-                    where !child.reconciled && child.cleared != cleared {
-                    var childCopy = child
-                    childCopy.cleared = cleared
-                    batch.append(childCopy)
+
+            if let parentId = tx.parentId {
+                guard let database else {
+                    self.error = BudgetStoreError.syncNotConfigured.localizedDescription
+                    continue
                 }
-                updated.append(contentsOf: batch)
-            } catch {
-                // Skip the parent when its children can't be read — a parent
-                // that flips without them leaves the split inconsistent.
-                self.error = String(format: String(localized: "Failed to update cleared status: %@"), error.localizedDescription)
+                do {
+                    guard let parent = try await database.fetchTransaction(id: parentId) else {
+                        continue
+                    }
+                    guard !parent.reconciled else {
+                        if tx.cleared != cleared || parent.cleared != cleared {
+                            lockedIds.insert(parent.id)
+                        }
+                        continue
+                    }
+                    splitParentIds.insert(parent.id)
+                    if rootIds.insert(parent.id).inserted {
+                        roots.append(parent)
+                    }
+                } catch {
+                    self.error = String(format: String(localized: "Failed to update cleared status: %@"), error.localizedDescription)
+                }
+            } else if rootIds.insert(tx.id).inserted {
+                roots.append(tx)
             }
         }
-        // The reconciled lock is silent otherwise: say which part of the
-        // selection stayed put.
-        let locked = transactions.filter { $0.reconciled && $0.cleared != cleared }.count
-        if locked > 0 {
-            self.error = Self.lockedReconciledMessage(count: locked)
+
+        var updated: [Transaction] = []
+        for tx in roots {
+            let updatesParent = tx.cleared != cleared
+            let updatesChildren = tx.isParent && (updatesParent || splitParentIds.contains(tx.id))
+            guard updatesParent || updatesChildren else { continue }
+
+            var batch: [Transaction] = []
+            if updatesParent {
+                var copy = tx
+                copy.cleared = cleared
+                batch.append(copy)
+            }
+            if updatesChildren {
+                guard let database else {
+                    self.error = BudgetStoreError.syncNotConfigured.localizedDescription
+                    continue
+                }
+                do {
+                    // Reconciled children stay locked even when their parent
+                    // or a sibling was the selected row.
+                    for child in try await database.fetchChildTransactions(parentId: tx.id)
+                        where !child.reconciled && child.cleared != cleared {
+                        var childCopy = child
+                        childCopy.cleared = cleared
+                        batch.append(childCopy)
+                    }
+                } catch {
+                    // Skip the whole split when its children can't be read.
+                    self.error = String(format: String(localized: "Failed to update cleared status: %@"), error.localizedDescription)
+                    continue
+                }
+            }
+            updated.append(contentsOf: batch)
+        }
+
+        if !lockedIds.isEmpty {
+            self.error = Self.lockedReconciledMessage(count: lockedIds.count)
         }
         guard !updated.isEmpty else { return }
         do {
@@ -8652,15 +8828,16 @@ final class BudgetStore: ObservableObject {
     }
 
     /// Set (or clear, with nil) the category of several transactions as one
-    /// sync write. Reconciled rows stay locked, and transfers and split
-    /// parents take no category, so both are left as they are; how many were
-    /// skipped is reported through `error`.
+    /// sync write. Reconciled rows stay locked, as do split parents and
+    /// transfers whose legs don't take a category; skipped rows are reported
+    /// through `error`.
     func setCategory(_ categoryId: String?, for transactions: [Transaction]) async {
         guard let syncClient else {
             self.error = BudgetStoreError.syncNotConfigured.localizedDescription
             return
         }
         let name = categoryGroups.flatMap(\.categories).first { $0.id == categoryId }?.name
+        let offBudgetIds = offBudgetAccountIds
         var originals: [Transaction] = []
         var updated: [Transaction] = []
         var locked = 0
@@ -8668,7 +8845,13 @@ final class BudgetStore: ObservableObject {
         for tx in transactions where tx.categoryId != categoryId {
             if tx.reconciled {
                 locked += 1
-            } else if tx.isParent || tx.transferId != nil || tx.transferAcct != nil {
+            } else if tx.isParent ||
+                ((tx.transferId != nil || tx.transferAcct != nil)
+                    && !Self.transferLegTakesCategory(
+                        leg: tx.accountId,
+                        partner: tx.transferAcct,
+                        offBudgetAccountIds: offBudgetIds
+                    )) {
                 unsupported += 1
             } else {
                 originals.append(tx)
@@ -8882,6 +9065,15 @@ final class BudgetStore: ObservableObject {
             return partner
         }
         return try await database.fetchSplitChild(id: partnerId)
+    }
+
+    /// A split child is a line of its parent, not a transaction of its own:
+    /// deleting it leaves a split that no longer adds up, and a copy would
+    /// count its amount twice. Skipped children are reported through `error`.
+    private func skippingSplitChildren(_ transactions: [Transaction]) -> [Transaction] {
+        let kept = transactions.filter { $0.parentId == nil }
+        reportSkipped(locked: 0, unsupported: transactions.count - kept.count)
+        return kept
     }
 
     /// Tell the user which part of a batch edit stayed as it was.
@@ -10857,6 +11049,13 @@ final class BudgetStore: ObservableObject {
     func deleteSchedule(_ schedule: ScheduleSummary) async throws {
         guard let syncClient else { throw BudgetStoreError.syncNotConfigured }
         try await syncClient.deleteSchedule(schedule)
+        // Removed here rather than pruned on load, so a schedule that merely hasn't loaded keeps its tile.
+        AccountIconCustomizationStore.shared.setScheduleTile(
+            icon: nil, tint: nil, budgetID: currentBudgetId, scheduleID: schedule.id
+        )
+        // The refresh re-reads the synced rows. Without this wait it can read the row before the clear lands
+        // and apply the old tile back over the one just removed.
+        await iconPushTask?.value
         await refreshDataOnly()
     }
 
@@ -12023,16 +12222,25 @@ extension BudgetStore {
     func reconcileSyncedAppearance() async {
         guard isOpenBudgetLoaded, let database, let syncClient, let budgetId = currentBudgetId else { return }
         let iconStore = AccountIconCustomizationStore.shared
-        iconStore.onChange = { [weak self] change in
-            Task { await self?.pushIconChange(change) }
+        iconStore.setChangeHandler(for: budgetId) { [weak self] change in
+            guard let self else { return }
+            let previous = iconPushTask
+            iconPushTask = Task {
+                await previous?.value
+                await self.pushIconChange(change)
+            }
         }
         do {
             let categoryRows = try await database.fetchPreferenceRows(prefix: SyncedIcon.categoryPrefix)
             let accountRows = try await database.fetchPreferenceRows(prefix: SyncedIcon.accountPrefix)
+            let scheduleRows = try await database.fetchPreferenceRows(prefix: SyncedIcon.schedulePrefix)
             guard self.database === database, currentBudgetId == budgetId else { return }
             let categories = SyncedIcon.values(in: categoryRows)
             let accountValues = SyncedIcon.values(in: accountRows)
-            iconStore.applySynced(categories: categories, accounts: accountValues, budgetID: budgetId)
+            iconStore.applySynced(
+                categories: categories, accounts: accountValues,
+                schedules: SyncedIcon.values(in: scheduleRows), budgetID: budgetId
+            )
 
             // Icons chosen before they synced move into rows that don't exist yet.
             let categoryIds = Set(categoryGroups.flatMap(\.categories).map(\.id))
@@ -12041,6 +12249,19 @@ extension BudgetStore {
                 try await syncClient.setPreference(
                     key: SyncedIcon.categoryPrefix + id,
                     value: SyncedIcon.encode(existing: nil, icon: SyncedIcon.syncedKey(forLocal: name), color: nil)
+                )
+            }
+            let scheduleIds = Set(schedules.map(\.id))
+            let scheduleIcons = iconStore.scheduleIcons(for: budgetId)
+            let scheduleTints = iconStore.scheduleTints(for: budgetId)
+            for id in Set(scheduleIcons.keys).union(scheduleTints.keys)
+                where scheduleRows[id] == nil && scheduleIds.contains(id) {
+                try await syncClient.setPreference(
+                    key: SyncedIcon.schedulePrefix + id,
+                    value: SyncedIcon.encode(
+                        existing: nil, icon: scheduleIcons[id].map(SyncedIcon.syncedKey(forLocal:)), color: nil,
+                        tint: scheduleTints[id]?.rawValue
+                    )
                 )
             }
             for account in accounts where accountRows[account.id] == nil {
@@ -12066,6 +12287,8 @@ extension BudgetStore {
         let id: String
         let icon: String?
         let color: String?
+        var tint: String?
+        var keepingTint = true
         switch change {
         case .category(let budget, let categoryId, let name):
             guard budget == budgetId else { return }
@@ -12075,10 +12298,15 @@ extension BudgetStore {
             let syncedIcon = logoURL.map(SyncedIcon.syncedLogoKey(forURL:))
                 ?? name.map(SyncedIcon.syncedKey(forLocal:))
             (prefix, id, icon, color) = (SyncedIcon.accountPrefix, accountId, syncedIcon, tint)
+        case .schedule(let budget, let scheduleId, let chosen, let accent):
+            guard budget == budgetId else { return }
+            (prefix, id, icon, color) = (SyncedIcon.schedulePrefix, scheduleId, chosen.map(SyncedIcon.syncedKey(forLocal:)), nil)
+            tint = accent?.rawValue
+            keepingTint = false
         }
         do {
             let existing = try await database.fetchPreference(id: prefix + id)
-            let value = SyncedIcon.encode(existing: existing, icon: icon, color: color)
+            let value = SyncedIcon.encode(existing: existing, icon: icon, color: color, tint: tint, keepingTint: keepingTint)
             guard value != existing else { return }
             try await syncClient.setPreference(key: prefix + id, value: value)
         } catch {
