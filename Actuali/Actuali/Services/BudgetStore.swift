@@ -1660,7 +1660,7 @@ final class BudgetStore: ObservableObject {
     /// Count the Budget tab badge displays: the current month's overspent
     /// categories, or 0 when the badge is turned off in Settings.
     var overspentBadgeCount: Int {
-        showOverspentBadge ? (currentBudgetMonth?.overspentCount ?? 0) : 0
+        showOverspentBadge ? (currentBudgetMonth?.overspentCount(hidingDecimalPlaces: hideDecimalPlaces) ?? 0) : 0
     }
 
     // MARK: - User Preferences (per-budget, stored in UserDefaults)
@@ -1850,7 +1850,8 @@ final class BudgetStore: ObservableObject {
            let renewalDate = config?.annualFeeRenewalDate,
            let anchor = DayDate(yyyymmdd: renewalDate) {
             let name = accounts.first { $0.id == accountId }?.name ?? String(localized: "Credit Card")
-            // Yearly recurrence skips Feb 29 in short years. Use February's last day instead.
+            // Actual before 27.1.0 skips Feb 29 in short years, so use February's last day. Changing this
+            // shape would also reset the next date of existing fee schedules when the card is saved again.
             let recurrence = anchor.month == 2 && anchor.day == 29
                 ? RecurConfig(frequency: .monthly, interval: 12, start: anchor, patterns: [.init(type: "day", value: -1)])
                 : RecurConfig(frequency: .yearly, start: anchor)
@@ -4115,7 +4116,65 @@ final class BudgetStore: ObservableObject {
         // just isn't caught up yet.
         if await downloadAndOpen(remoteBudget) {
             await runInitialSync()
+        } else {
+            await reopenCurrentBudgetAfterFailedDownload(of: remoteBudget.id)
         }
+    }
+
+    // MARK: - Sync reset
+
+    /// The budget the download-again question is on screen for. Answering it
+    /// is the consent to lose what hasn't synced.
+    @Published var budgetIdToRedownload: String?
+
+    /// The budget already asked about unprompted, so it is asked once.
+    private var redownloadPromptedBudgetId: String?
+
+    /// Asks unprompted, once whatever is on screen is closed.
+    private func askToDownloadAgainWhenIdle() async {
+        let budgetId = currentBudgetId
+        while UIApplication.shared.isPresentingModally {
+            try? await Task.sleep(for: .seconds(1))
+        }
+        guard budgetId == currentBudgetId, syncStatus.state == .needsRedownload else { return }
+        budgetIdToRedownload = budgetId
+    }
+
+    /// Replaces the open budget with the server's current copy, keeping a
+    /// backup of this one. Returns the budget instead when its new encryption
+    /// password is needed first.
+    func downloadAgain(_ budgetId: String) async -> RemoteBudget? {
+        guard budgetId == currentBudgetId, downloadingBudgetId == nil, let database,
+              let fileId = currentLocalBudget?.cloudFileId else { return nil }
+        do {
+            let info = try await serverClient.getFileInfo(fileId: fileId)
+            // Halfway through a reset there is no sync group yet, and a copy
+            // taken now could never sync.
+            guard info.deleted == 0, let groupId = info.groupId else { throw ActualServerError.fileNotFound }
+            // Unconditional: a freshly reset file has no sync watermark, so after
+            // a relaunch unsynced changes can't be told from synced ones.
+            // Nothing is replaced unless this succeeds.
+            try await backupService.makeBackup(budgetId: budgetId, database: database)
+            await refreshBackups()
+            let budget = RemoteBudget(
+                id: fileId, name: info.name, groupId: groupId, isEncrypted: info.encryptMeta != nil
+            )
+            if let keyId = info.encryptMeta?.keyId, EncryptionKeyManager.load(fileId: fileId)?.keyId != keyId {
+                return budget
+            }
+            await downloadBudget(budget)
+        } catch {
+            self.error = error.localizedDescription
+        }
+        return nil
+    }
+
+    private func reopenCurrentBudgetAfterFailedDownload(of fileId: String) async {
+        guard database == nil, let budgetId = currentBudgetId,
+              currentLocalBudget?.cloudFileId == fileId else { return }
+        let failure = error
+        await loadLocalBudget(budgetId)
+        error = failure
     }
 
     /// Downloads, imports and loads a budget. Returns whether it actually got
@@ -4191,6 +4250,7 @@ final class BudgetStore: ObservableObject {
             currentBudgetId = metadata.id
             isInitialSyncing = true
             opened = true
+            redownloadPromptedBudgetId = nil
             // The initial sync below can pull weeks of history, and this file's
             // messages_crdt rowids come from whichever client uploaded it, so a
             // watermark left by a previous copy of the same budget points at
@@ -4248,7 +4308,7 @@ final class BudgetStore: ObservableObject {
     func unlockAndOpen(_ remoteBudget: RemoteBudget, password: String) async -> String? {
         do {
             let keyInfo = try await serverClient.getKeyInfo(fileId: remoteBudget.id)
-            let loaded = try EncryptionKeyManager.deriveAndValidate(password: password, keyInfo: keyInfo)
+            let loaded = try await EncryptionKeyManager.deriveAndValidate(password: password, keyInfo: keyInfo)
             try EncryptionKeyManager.store(loaded, fileId: remoteBudget.id)
         } catch let e as EncryptionKeyError {
             return e.errorDescription
@@ -4266,6 +4326,7 @@ final class BudgetStore: ObservableObject {
             // nothing must not stay behind, or the next attempt would skip
             // the password and retry on its own.
             try? EncryptionKeyManager.remove(fileId: remoteBudget.id)
+            await reopenCurrentBudgetAfterFailedDownload(of: remoteBudget.id)
         }
         return error // any download error surfaced by downloadAndOpen
     }
@@ -4610,11 +4671,13 @@ final class BudgetStore: ObservableObject {
             let metadataPath = fileManager.metadataPath(for: budgetId)
             var groupId = ""
             var fileId: String = budgetId
+            var encryptKeyId: String?
 
             if let metadataData = try? Data(contentsOf: metadataPath),
                let metadata = try? JSONDecoder().decode(BudgetMetadata.self, from: metadataData) {
                 fileId = metadata.cloudFileId ?? budgetId
                 groupId = metadata.groupId ?? ""
+                encryptKeyId = metadata.encryptKeyId
                 syncDetachedByRestore = (metadata.cloudFileId != nil && groupId.isEmpty)
             } else {
                 syncDetachedByRestore = false
@@ -4648,7 +4711,7 @@ final class BudgetStore: ObservableObject {
                         fileId: fileId,
                         groupId: groupId,
                         encryptionKey: loadedKey?.key,
-                        keyId: loadedKey?.keyId
+                        keyId: loadedKey?.keyId ?? encryptKeyId
                     )
                     guard database === openedDb, self.syncClient === syncClient else {
                         return
@@ -10857,6 +10920,10 @@ final class BudgetStore: ObservableObject {
                 guard let self, syncStatus.state != state else { return }
                 let wasSyncing = syncStatus.state == .syncing
                 syncStatus.state = state
+                if state == .needsRedownload, redownloadPromptedBudgetId != currentBudgetId {
+                    redownloadPromptedBudgetId = currentBudgetId
+                    Task { await self.askToDownloadAgainWhenIdle() }
+                }
                 if wasSyncing, state == .idle {
                     Task { await self.postDueSchedulesAfterSync() }
                 }
@@ -11348,11 +11415,26 @@ final class BudgetStore: ObservableObject {
         await fetchBudgetMonth(month)
     }
 
+    /// The moves Actual records in the month's note (GH #568): covering an
+    /// overspent category or an overbudgeted month, and moving money out of a
+    /// category. Handing out To Budget's own surplus isn't one of them.
+    enum NotedBudgetMove {
+        case cover
+        case transfer
+    }
+
     /// Move budgeted funds between categories (GH #128), nil meaning the
     /// month's "To Budget" pool on that side. Writes through the sync engine
     /// (optimistic local-first), then refetches the month so both categories'
-    /// published Available figures recompute.
-    func transferBudget(month: String, fromCategoryId: String?, toCategoryId: String?, amountCents: Int) async throws {
+    /// published Available figures recompute. A `notedMove` also adds its line
+    /// to the month's note.
+    func transferBudget(
+        month: String,
+        fromCategoryId: String?,
+        toCategoryId: String?,
+        amountCents: Int,
+        notedMove: NotedBudgetMove? = nil
+    ) async throws {
         guard let syncClient else {
             throw BudgetStoreError.syncNotConfigured
         }
@@ -11367,9 +11449,42 @@ final class BudgetStore: ObservableObject {
             month: month,
             fromCategoryId: fromCategoryId,
             toCategoryId: toCategoryId,
-            amount: amountCents
+            amount: amountCents,
+            monthNoteLine: notedMove.flatMap {
+                movementNoteLine($0, fromCategoryId: fromCategoryId, toCategoryId: toCategoryId, amountCents: amountCents)
+            }
         )
+        if notedMove != nil {
+            dataVersion += 1
+            await refreshGoalProgress()
+        }
         await fetchBudgetMonth(month)
+    }
+
+    private func movementNoteLine(
+        _ move: NotedBudgetMove,
+        fromCategoryId: String?,
+        toCategoryId: String?,
+        amountCents: Int
+    ) -> String? {
+        let categories = categoryGroups.flatMap(\.categories)
+        func name(_ id: String?, orPool pool: String) -> String? {
+            guard let id else { return pool }
+            return categories.first { $0.id == id }?.name
+        }
+        guard let from = name(fromCategoryId, orPool: "To Budget"),
+              let to = name(toCategoryId, orPool: move == .cover ? "Overbudgeted" : "To Budget")
+        else { return nil }
+        // Actual writes the bare number, always with the decimals of the
+        // currency: none for these three in its currencies list.
+        let amount = CurrencyAmountFormat.string(
+            cents: amountCents,
+            currencyCode: "",
+            narrowSymbol: false,
+            wholeUnits: ["IRR", "JPY", "KRW"].contains(currencyCode),
+            numberFormat: numberFormat
+        )
+        return EntityNote.movementLine(amount: amount, from: from, to: to, on: Date())
     }
 
     // MARK: - Goal Templates (budget goals, GH #371)

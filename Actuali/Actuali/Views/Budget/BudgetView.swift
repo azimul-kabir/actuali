@@ -919,6 +919,13 @@ struct BudgetView: View {
         }
     }
 
+    /// Clean's summary is glass over the rows on iOS 26. A group name pinned
+    /// under it would be bare text over them (GH #1040), and in the glass it
+    /// comes apart from its own rows, so there it scrolls along with them.
+    private var pinsGroupName: Bool {
+        isCompact || !LiquidGlass.isAvailable
+    }
+
     /// The pinned summary plus the scrolling budget table, shown once a
     /// budget month has loaded. Extracted from `body` so the whole screen
     /// stays within the compiler's type-check budget.
@@ -946,13 +953,21 @@ struct BudgetView: View {
                     table
                 }
             } else {
-                CollapsingHeader(collapse: collapse, background: backdrop) { collapse in
+                CollapsingHeader(
+                    collapse: collapse,
+                    background: backdrop,
+                    // Only glass has use for the rows behind it: not reordering,
+                    // or a tracking budget without its overview. Compact's two
+                    // panels would mirror them where they meet.
+                    fadesRows: !pinsGroupName && !isReordering
+                        && (budgetStore.showCleanBudgetOverview || budget.toBudget != nil)
+                ) { collapse in
                     // Reordering needs the room more than Clean's tall header.
                     // Compact's stays, and open: that list doesn't fold it.
                     if showsMonth {
                         topPanel(budget, collapse: isReordering ? nil : collapse)
                     }
-                    if !isReordering {
+                    if !isReordering, pinsGroupName {
                         if collapse != nil {
                             stickyHeader(budget)
                                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { stickyHeaderHeight = $0 }
@@ -1062,24 +1077,25 @@ struct BudgetView: View {
         }
     }
 
-    /// Clean style: each group is a header over one rounded card. The header
-    /// of the group at the top lives in the top bar (`stickyGroupHeader`), so
-    /// rows scroll under it like they do under the summary. A ScrollView
-    /// rather than a List: a context menu can't attach to a List section header.
+    /// Clean style: each group is a header over one rounded card. Before iOS 26
+    /// the header of the group at the top lives in the top bar
+    /// (`stickyGroupHeader`), so rows scroll under it like they do under the
+    /// summary. A ScrollView rather than a List: a context menu can't attach to
+    /// a List section header.
     private func cleanTable(_ budget: BudgetMonth) -> some View {
         let sectionIDs = tableSectionIDs(budget)
         return foldingTable {
             noMatchingCategories
 
             ForEach(groupedCategories, id: \.id) { group in
-                // The first group's header is the bar's until it scrolls away.
-                cleanGroupSection(group, showsHeader: group.id != sectionIDs.first)
+                // A pinned first header is the bar's until it scrolls away.
+                cleanGroupSection(group, showsHeader: !pinsGroupName || group.id != sectionIDs.first)
             }
 
             // Income group last, matching the bottom of the web UI's
             // budget table.
             if categoryFilter == .all, !displayedIncomeCategories(in: budget).isEmpty {
-                cleanIncomeSection(budget, showsHeader: Self.incomeGroupCollapseID != sectionIDs.first)
+                cleanIncomeSection(budget, showsHeader: !pinsGroupName || Self.incomeGroupCollapseID != sectionIDs.first)
             }
         }
     }
@@ -1197,7 +1213,7 @@ struct BudgetView: View {
 
     /// Reports when a header reaches the top bar, from the table's rows.
     private func tracksScrolledPast(_ id: String) -> some ViewModifier {
-        ScrolledPastTracker(id: id, tracker: sticky)
+        ScrolledPastTracker(id: id, tracker: sticky, isEnabled: pinsGroupName)
     }
 
     @ViewBuilder
@@ -1516,7 +1532,9 @@ struct BudgetView: View {
                 // without changing the user's normal-table visibility setting.
                 let base = isReordering || categoryFilter == .all
                     ? budgetStore.visibleCategoryBudgets(items, includeSpent: isReordering)
-                    : items.filter(categoryFilter.includes)
+                    : items.filter {
+                        categoryFilter.includes($0, hidingDecimalPlaces: budgetStore.hideDecimalPlaces)
+                    }
                 let visible = base
                     .sorted { $0.categorySortOrder < $1.categorySortOrder }
                 // A group whose rows are all hidden drops out entirely rather
@@ -1604,6 +1622,7 @@ private struct TwoLineName: View {
 /// Status filters above the category list, so checking the month never
 /// requires opening a menu or scrolling past a large card.
 struct BudgetCheckInStrip: View {
+    @EnvironmentObject private var budgetStore: BudgetStore
     let budget: BudgetMonth
     @Binding var selection: BudgetCategoryFilter
     @Environment(\.locale) private var locale
@@ -1639,7 +1658,9 @@ struct BudgetCheckInStrip: View {
     }
 
     private func count(for filter: BudgetCategoryFilter) -> Int {
-        budget.categoryBudgets.count(where: filter.includes)
+        budget.categoryBudgets.count {
+            filter.includes($0, hidingDecimalPlaces: budgetStore.hideDecimalPlaces)
+        }
     }
 }
 
@@ -1696,7 +1717,9 @@ struct CleanCategoryBudgetRow: View {
                 } label: {
                     HStack(spacing: 6) {
                         if budgetStore.showCategoryStatusDots {
-                            CompactCategoryStatusDot(state: category.statusState)
+                            CompactCategoryStatusDot(
+                                state: category.statusState(hidingDecimalPlaces: budgetStore.hideDecimalPlaces)
+                            )
                         }
                         CategoryIcon(id: category.categoryId)
                         Text(category.categoryName)
@@ -1896,9 +1919,14 @@ func balanceColor(
     _ category: CategoryBudget,
     goalsEnabled: Bool,
     isMasked: Bool,
+    hideDecimalPlaces: Bool = false,
     statusColor: (CategoryProgressState) -> Color
 ) -> Color {
-    let tone = balanceTone(category, goalsEnabled: goalsEnabled)
+    let tone = balanceTone(
+        category,
+        goalsEnabled: goalsEnabled,
+        hideDecimalPlaces: hideDecimalPlaces
+    )
     if isMasked {
         return .primary
     }
@@ -1907,7 +1935,11 @@ func balanceColor(
     case .overspent: return statusColor(.overspent)
     case .warning: return statusColor(.goalInProgress)
     case .overfunded: return statusColor(.goalOverfunded)
-    case .positive: return statusColor(goalsEnabled ? category.balancePillState : category.progressState)
+    case .positive:
+        let state = goalsEnabled
+            ? category.balancePillState(hidingDecimalPlaces: hideDecimalPlaces)
+            : category.progressState(hidingDecimalPlaces: hideDecimalPlaces)
+        return statusColor(state)
     }
 }
 
@@ -1916,8 +1948,13 @@ extension BudgetStore {
         visible && !hideBalances ? balanceColor(for: amount, accent: accent) : neutral
     }
 
+    /// The amount as shown, so a total that reads "0" isn't colored by its hidden cents.
+    func displayedCents(_ cents: Int) -> Int {
+        hideDecimalPlaces ? CurrencyAmountFormat.roundedToWholeUnits(cents) : cents
+    }
+
     func compactBalanceColor(_ amount: Int) -> Color {
-        switch CompactBalanceTone(amount: amount, isMasked: hideBalances) {
+        switch CompactBalanceTone(amount: displayedCents(amount), isMasked: hideBalances) {
         case .negative, .positive: balanceColor(for: amount, accent: accent)
         case .zero: .secondary
         case .masked: .primary
@@ -1927,23 +1964,29 @@ extension BudgetStore {
     func categoryBalanceColor(for category: CategoryBudget) -> Color {
         balanceColor(
             category, goalsEnabled: goalTemplatesEnabled, isMasked: hideBalances,
-            statusColor: categoryStatusDotColor(for:)
+            hideDecimalPlaces: hideDecimalPlaces, statusColor: categoryStatusDotColor(for:)
         )
     }
 }
 
 /// What the balance shows, as a tone rather than a color, so the widgets
 /// can be sent the same answer and follow the Budget tab.
-func balanceTone(_ category: CategoryBudget, goalsEnabled: Bool) -> CategoryBalanceTone {
-    if category.isOverspent {
-        return .overspent
-    }
-    switch goalsEnabled ? category.balancePillState : category.progressState {
+func balanceTone(
+    _ category: CategoryBudget,
+    goalsEnabled: Bool,
+    hideDecimalPlaces: Bool = false
+) -> CategoryBalanceTone {
+    let available = category.displayedAvailable(hidingDecimalPlaces: hideDecimalPlaces)
+    let state = goalsEnabled
+        ? category.balancePillState(hidingDecimalPlaces: hideDecimalPlaces)
+        : category.progressState(hidingDecimalPlaces: hideDecimalPlaces)
+    switch state {
+    case .overspent: return .overspent
     case .goalInProgress: return .warning
     case .goalOverfunded: return .overfunded
     // A funded goal stays green at zero, as on the web (GH #909).
     case .goalReached: return .positive
-    default: return CategoryBalanceTone(available: category.available)
+    default: return CategoryBalanceTone(available: available)
     }
 }
 
@@ -2245,7 +2288,7 @@ struct BudgetGroupHeader: View {
             } else if let balanceTotal {
                 Text(budgetStore.displayBalance(balanceTotal))
                     .font(.headline.weight(.regular))
-                    .foregroundStyle(budgetStore.signedAmountColor(balanceTotal, when: balanceTotal < 0))
+                    .foregroundStyle(budgetStore.signedAmountColor(balanceTotal, when: budgetStore.displayedCents(balanceTotal) < 0))
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
             }
@@ -2409,18 +2452,21 @@ extension CategoryProgressState {
 extension CategoryBudget {
     /// What VoiceOver reads for the row's progress bar. The widgets read
     /// the same words, which the app writes into their snapshot.
-    func progressAccessibilityLabel(locale: Locale) -> String {
+    func progressAccessibilityLabel(
+        locale: Locale,
+        hidingDecimalPlaces: Bool = false
+    ) -> String {
         if usesGoalProgress {
             return ReportStrings.format(
                 "%@, %lld percent of goal",
-                statusState.statusText(locale: locale),
+                statusState(hidingDecimalPlaces: hidingDecimalPlaces).statusText(locale: locale),
                 Int64((progressFraction(inverted: false) * 100).rounded()),
                 locale: locale
             )
         }
         return ReportStrings.format(
             "%@, spent %lld percent of available",
-            progressState.statusText(locale: locale),
+            progressState(hidingDecimalPlaces: hidingDecimalPlaces).statusText(locale: locale),
             Int64((progressFraction * 100).rounded()),
             locale: locale
         )
@@ -2439,12 +2485,19 @@ struct CategoryProgressBar: View {
         category.progressFraction(inverted: budgetStore.showInverseBudgetProgressBars)
     }
 
+    private var statusState: CategoryProgressState {
+        category.statusState(hidingDecimalPlaces: budgetStore.hideDecimalPlaces)
+    }
+
     private var statusColor: Color {
-        budgetStore.categoryStatusDotColor(for: category.statusState)
+        budgetStore.categoryStatusDotColor(for: statusState)
     }
 
     private var trackTint: Color {
-        category.statusState.trackColor(status: statusColor, inverted: budgetStore.showInverseBudgetProgressBars)
+        statusState.trackColor(
+            status: statusColor,
+            inverted: budgetStore.showInverseBudgetProgressBars
+        )
     }
 
     var body: some View {
@@ -2463,7 +2516,10 @@ struct CategoryProgressBar: View {
         // itself and not only in the pill.
         .animation(AppAnimation.amount, value: fraction)
         .accessibilityElement()
-        .accessibilityLabel(category.progressAccessibilityLabel(locale: locale))
+        .accessibilityLabel(category.progressAccessibilityLabel(
+            locale: locale,
+            hidingDecimalPlaces: budgetStore.hideDecimalPlaces
+        ))
     }
 }
 
@@ -2898,6 +2954,8 @@ struct StickyGroupObserver<Header: View>: View {
 private struct ScrolledPastTracker: ViewModifier {
     let id: String
     @ObservedObject var tracker: StickyGroupTracker
+    /// False where no header is pinned: the tracker would hide the next one.
+    let isEnabled: Bool
 
     func body(content: Content) -> some View {
         content
@@ -2906,7 +2964,9 @@ private struct ScrolledPastTracker: ViewModifier {
             .onGeometryChange(for: CGFloat.self) { proxy in
                 (proxy.frame(in: .global).minY * 2).rounded() / 2
             } action: { top in
-                tracker.setTop(top, for: id)
+                if isEnabled {
+                    tracker.setTop(top, for: id)
+                }
             }
     }
 }
