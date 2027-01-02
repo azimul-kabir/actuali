@@ -324,6 +324,12 @@ enum ServerVersion {
         isAtLeast(version, major: 26, minor: 9)
     }
 
+    /// The `account_group` condition and the `hasNoneOfTags` op arrived in
+    /// Actual 27.1.0. Older clients can't load a rule that uses either.
+    static func supportsActual271Conditions(_ version: String?) -> Bool {
+        isAtLeast(version, major: 27, minor: 1)
+    }
+
     private static func isAtLeast(_ version: String?, major wantMajor: Int, minor wantMinor: Int) -> Bool {
         guard let version else { return false }
         let parts = version.split(separator: ".").map { Int($0) }
@@ -948,15 +954,14 @@ actor ActualServerClient {
     }
 
     /// Begin an OpenID login by POSTing to `/account/login` with
-    /// `loginMethod = "openid"`. The server validates `returnURL` (its hostname
-    /// must match the server or be `localhost`), stores a pending request, and
+    /// `loginMethod = "openid"`. The server validates `returnURL` (see
+    /// `OpenIDAuthenticator`), stores a pending request, and
     /// returns the OpenID provider's authorization URL to open in a browser.
     ///
     /// - Parameters:
     ///   - returnURL: where the server should redirect after the OP callback.
-    ///     Use a custom-scheme URL whose host is `localhost` (e.g.
-    ///     `actuali://localhost`) so it passes the server's redirect check and
-    ///     can be intercepted by `ASWebAuthenticationSession`.
+    ///     Pass `OpenIDAuthenticator.returnURL`, which passes the server's
+    ///     redirect check and can be intercepted by `ASWebAuthenticationSession`.
     ///   - firstTimePassword: required only when the server also has password
     ///     auth configured and no named users exist yet (first login).
     /// - Returns: the authorization URL to present to the user.

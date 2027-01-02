@@ -17,9 +17,9 @@ private struct FloatingGlass<S: Shape>: ViewModifier {
         if #available(iOS 26.0, *) {
             content.glassEffect(.regular, in: shape)
         } else {
-            content
-                .background(fallback, in: shape)
-                .shadow(radius: 4)
+            // On the fill, not the view: a view's shadow also falls behind the
+            // text, which shows through the translucent material.
+            content.background(fallback.shadow(.drop(radius: 4)), in: shape)
         }
     }
 }
@@ -40,6 +40,16 @@ extension View {
             safeAreaInset(edge: edge, spacing: 0) {
                 content().background(fallback)
             }
+        }
+    }
+
+    /// Without what iOS 26 draws where a scroll view meets the bar above it.
+    @ViewBuilder
+    func topScrollEdgeEffectHidden() -> some View {
+        if #available(iOS 26.0, *) {
+            scrollEdgeEffectHidden(true, for: .top)
+        } else {
+            self
         }
     }
 
@@ -76,26 +86,6 @@ extension View {
 }
 
 extension View {
-    /// A hero card: accent-tinted Liquid Glass on iOS 26, standing in for
-    /// Actua's tinted container, and the same tint as a fill before that.
-    func heroGlass() -> some View {
-        modifier(HeroGlass())
-    }
-}
-
-private struct HeroGlass: ViewModifier {
-    private let shape = RoundedRectangle(cornerRadius: 28, style: .continuous)
-
-    func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
-            content.glassEffect(.regular.tint(Color.accentColor.opacity(0.18)), in: shape)
-        } else {
-            content.background(Color.accentColor.opacity(0.12), in: shape)
-        }
-    }
-}
-
-extension View {
     /// A pinned section header: an opaque bar before iOS 26. On iOS 26 just the
     /// title, as the pinned bar around it softens or hides the rows under it.
     @ViewBuilder
@@ -124,8 +114,7 @@ extension View {
 }
 
 enum LiquidGlass {
-    /// iOS 26 and later, where the top panels are glass and the system softens
-    /// whatever scrolls beneath them.
+    /// iOS 26 and later, where the top panels are glass.
     nonisolated static var isAvailable: Bool {
         if #available(iOS 26.0, *) {
             true
